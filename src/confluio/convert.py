@@ -4,7 +4,8 @@ Markdown is parsed as CommonMark plus GitHub tables and strikethrough. Raw
 HTML in the Markdown is shown as text rather than passed through, because
 storage format must be well-formed XML and Confluence rejects the whole page
 otherwise. Fenced code becomes the Code Block macro; local images become page
-attachments, which the importer uploads once the page exists.
+attachments, which the importer uploads once the page exists; links to other
+Markdown files imported alongside become links to their pages.
 """
 
 from __future__ import annotations
@@ -37,6 +38,8 @@ LANGUAGE_ALIASES = {
     "rb": "ruby",
     "kt": "kotlin",
 }
+
+MARKDOWN_SUFFIXES = (".md", ".markdown", ".mdown", ".mkd")
 
 FRONT_MATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 FRONT_MATTER_TITLE = re.compile(r"^title:[ \t]*(.+?)[ \t]*$", re.MULTILINE)
@@ -72,17 +75,28 @@ def page_title(text: str, fallback: str) -> str:
     return fm_title or _leading_h1(_md().parse(body)) or fallback
 
 
-def to_storage(text: str, base_dir: Path, title: str = "") -> Converted:
+def to_storage(
+    text: str, base_dir: Path, title: str = "", pages: dict[Path, str] | None = None
+) -> Converted:
     """Convert Markdown to storage format. A leading # heading that matches the
     page title is dropped, since Confluence already shows the title above the
-    body. Relative image paths resolve against base_dir."""
+    body. Relative image and link paths resolve against base_dir.
+
+    pages maps the (resolved) paths of the files imported together to their
+    page titles: a link to one of them becomes a link to its page."""
     _, body = split_front_matter(text)
     md = _md()
     tokens = md.parse(body)
     if title and _leading_h1(tokens) == title.strip():
         tokens = tokens[3:]  # heading_open, inline, heading_close
     result = Converted("")
-    env = {"base_dir": base_dir, "result": result, "by_path": {}}
+    env = {
+        "base_dir": base_dir,
+        "result": result,
+        "by_path": {},
+        "pages": pages or {},
+        "open_links": [],  # per open link: True if it became a page link
+    }
     result.storage = md.renderer.render(tokens, md.options, env)
     return result
 
@@ -93,6 +107,8 @@ def _md() -> MarkdownIt:
     md.add_render_rule("fence", _render_code)
     md.add_render_rule("code_block", _render_code)
     md.add_render_rule("image", _render_image)
+    md.add_render_rule("link_open", _render_link_open)
+    md.add_render_rule("link_close", _render_link_close)
     return md
 
 
@@ -127,6 +143,34 @@ def _render_code(self, tokens, idx, options, env) -> str:
     )
 
 
+def _local_path(src: str, base_dir: Path) -> Path | None:
+    """The file a relative link or image points at; None for URLs and #anchors."""
+    if not src or src.startswith("#") or urlparse(src).scheme:
+        return None
+    return (base_dir / unquote(src.split("#")[0].split("?")[0])).resolve()
+
+
+def _render_link_open(self, tokens, idx, options, env) -> str:
+    href = str(tokens[idx].attrGet("href") or "")
+    path = _local_path(href, env["base_dir"])
+    title = env["pages"].get(path) if path else None
+    env["open_links"].append(title is not None)
+    if title is None:
+        if path and path.suffix.lower() in MARKDOWN_SUFFIXES:
+            env["result"].warnings.append(
+                f"Link to {href} left as is: that file isn't part of this import"
+            )
+        return self.renderToken(tokens, idx, options, env)
+    # Section anchors are dropped: Markdown slugs don't match Confluence's
+    return f'<ac:link><ri:page ri:content-title="{escapeHtml(title)}" /><ac:link-body>'
+
+
+def _render_link_close(self, tokens, idx, options, env) -> str:
+    if env["open_links"].pop():
+        return "</ac:link-body></ac:link>"
+    return self.renderToken(tokens, idx, options, env)
+
+
 def _render_image(self, tokens, idx, options, env) -> str:
     token = tokens[idx]
     src = str(token.attrGet("src") or "")
@@ -141,8 +185,8 @@ def _render_image(self, tokens, idx, options, env) -> str:
         result.warnings.append(f"Image left out ({scheme}: URLs aren't supported): {alt or src}")
         return escapeHtml(f"[image: {alt}]" if alt else "[image]")
 
-    path = (env["base_dir"] / unquote(src.split("#")[0].split("?")[0])).resolve()
-    if not path.is_file():
+    path = _local_path(src, env["base_dir"])
+    if path is None or not path.is_file():
         result.warnings.append(f"Image not found, left out: {src}")
         return escapeHtml(f"[missing image: {src}]")
     filename = _attachment_name(path, env)

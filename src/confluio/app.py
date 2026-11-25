@@ -11,6 +11,7 @@ from typing import Any
 from PySide6.QtCore import QSettings, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -18,6 +19,8 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
+    QLabel,
     QLineEdit,
     QMainWindow,
     QMessageBox,
@@ -25,6 +28,8 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QTextBrowser,
     QVBoxLayout,
@@ -33,11 +38,10 @@ from PySide6.QtWidgets import (
 
 from . import __version__, credentials
 from .client import ConfluenceClient, ConfluenceError, normalise_site, parse_page_id
-from .convert import page_title, to_storage
-from .importer import ImportResult, import_markdown, read_markdown
+from .convert import MARKDOWN_SUFFIXES, page_title, to_storage
+from .importer import ImportResult, check_titles, import_files, link_targets, read_markdown
 
 TOKEN_URL = "https://id.atlassian.com/manage-profile/security/api-tokens"
-MARKDOWN_SUFFIXES = (".md", ".markdown", ".mdown", ".mkd")
 
 
 class Worker(QThread):
@@ -65,12 +69,13 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"confluio {__version__}")
-        self.resize(900, 750)
+        self.resize(950, 820)
         self.setAcceptDrops(True)
         self.settings = QSettings("confluio", "confluio")
         self.worker: Worker | None = None
-        self.md_path: Path | None = None
-        self.md_text = ""
+        self.files: list[Path] = []  # in table order
+        self.texts: dict[Path, str] = {}
+        self.created: dict[Path, str] = {}  # page URL by file, once created
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -83,7 +88,7 @@ class MainWindow(QMainWindow):
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(self.tabs)
         splitter.addWidget(self.log)
-        splitter.setSizes([560, 120])
+        splitter.setSizes([640, 120])
         layout.addWidget(splitter)
 
         self.progress = QProgressBar()
@@ -167,26 +172,47 @@ class MainWindow(QMainWindow):
 
     # --- import -----------------------------------------------------------
 
+    FILE, TITLE, RESULT = range(3)
+
     def _import_tab(self) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        file_row = QHBoxLayout()
-        self.md_path_edit = QLineEdit(
-            readOnly=True, placeholderText="A Markdown file (or drop one on the window)"
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["File", "Page title", "Result"])
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(self.TITLE, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(self.RESULT, QHeaderView.ResizeMode.Stretch)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked
+            | QAbstractItemView.EditTrigger.EditKeyPressed
+            | QAbstractItemView.EditTrigger.AnyKeyPressed
         )
-        browse = QPushButton("Open file…")
-        browse.clicked.connect(self.choose_markdown)
-        file_row.addWidget(self.md_path_edit)
-        file_row.addWidget(browse)
-        layout.addLayout(file_row)
+        self.table.setToolTip(
+            "One page per file, created in this order. Double-click a title to edit it;\n"
+            "double-click a created page's link to open it."
+        )
+        self.table.itemChanged.connect(self._on_item_changed)
+        self.table.itemDoubleClicked.connect(self._open_result)
+        self.table.currentCellChanged.connect(lambda row, *_: self._show_preview(row))
+        layout.addWidget(self.table)
+
+        file_buttons = QHBoxLayout()
+        add = QPushButton("Add files…")
+        add.clicked.connect(self.choose_markdown)
+        remove = QPushButton("Remove")
+        remove.clicked.connect(self.remove_selected)
+        clear = QPushButton("Clear")
+        clear.clicked.connect(self.clear_files)
+        file_buttons.addWidget(add)
+        file_buttons.addWidget(remove)
+        file_buttons.addWidget(clear)
+        file_buttons.addStretch()
+        file_buttons.addWidget(QLabel("or drop Markdown files on the window"))
+        layout.addLayout(file_buttons)
 
         form = QFormLayout()
-        self.title = QLineEdit()
-        self.title.setToolTip(
-            "Suggested from the file: front matter title, else a leading # heading,\n"
-            "else the file name. A leading heading that matches is left out of the body."
-        )
-        self.title.textEdited.connect(self._refresh_storage)
         self.space = QComboBox(editable=True)
         self.space.setMinimumWidth(320)
         self.space.lineEdit().setPlaceholderText("Space key, e.g. ENG")
@@ -199,11 +225,10 @@ class MainWindow(QMainWindow):
         space_row.addStretch()
         self.parent_page = QLineEdit(placeholderText="optional: a page URL or id")
         self.parent_page.setToolTip(
-            "The new page goes under this one. Leave blank for the top of the space."
+            "The new pages go under this one. Leave blank for the top of the space."
         )
-        self.import_btn = QPushButton("Create page")
+        self.import_btn = QPushButton()
         self.import_btn.clicked.connect(self.run_import)
-        form.addRow("Title", self.title)
         form.addRow("Space", space_row)
         form.addRow("Parent page", self.parent_page)
         form.addRow(self.import_btn)
@@ -216,37 +241,107 @@ class MainWindow(QMainWindow):
         self.preview_tabs.addTab(self.preview, "Preview")
         self.preview_tabs.addTab(self.storage, "Storage format")
         layout.addWidget(self.preview_tabs)
+        self._update_import_button()
         return tab
 
     def choose_markdown(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
+        paths, _ = QFileDialog.getOpenFileNames(
             self, "Import Markdown", "", "Markdown (*.md *.markdown *.mdown *.mkd);;All files (*)"
         )
-        if path:
-            self.open_markdown(Path(path))
+        self.add_markdown([Path(p) for p in paths])
 
-    def open_markdown(self, path: Path) -> None:
-        try:
-            text = read_markdown(path)
-        except (OSError, UnicodeDecodeError) as e:
-            QMessageBox.critical(self, "confluio", f"Couldn't read {path}:\n{e}")
+    def add_markdown(self, paths: list[Path]) -> None:
+        """Add files to the list (skipping ones already there), suggesting a
+        title for each, and preview the first one added. Link warnings are
+        logged now; a link to a file added later is converted anyway."""
+        known = {p.resolve() for p in self.files}
+        first_new = None
+        self.table.blockSignals(True)  # itemChanged would treat each fill as an edit
+        for path in sorted(paths, key=lambda p: p.name.lower()):
+            if path.resolve() in known:
+                continue
+            try:
+                text = read_markdown(path)
+            except (OSError, UnicodeDecodeError) as e:
+                self._log(f"Couldn't read {path}: {e}")
+                continue
+            known.add(path.resolve())
+            self.files.append(path)
+            self.texts[path] = text
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            name = QTableWidgetItem(path.name)
+            name.setToolTip(str(path))
+            name.setFlags(name.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            result = QTableWidgetItem("")
+            result.setFlags(result.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.table.setItem(row, self.FILE, name)
+            self.table.setItem(row, self.TITLE, QTableWidgetItem(page_title(text, path.stem)))
+            self.table.setItem(row, self.RESULT, result)
+            first_new = row if first_new is None else first_new
+        self.table.blockSignals(False)
+        self.table.resizeColumnToContents(self.FILE)
+        self._update_import_button()
+        if first_new is not None:
+            self._log(f"{len(self.files)} files to import")
+            self.table.setCurrentCell(first_new, self.TITLE)
+            self._show_preview(first_new)
+            for row in range(first_new, len(self.files)):
+                for warning in self._converted(row).warnings:
+                    self._log(f"Warning ({self.files[row].name}): {warning}")
+
+    def remove_selected(self) -> None:
+        rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
+        for row in rows:
+            path = self.files.pop(row)
+            self.texts.pop(path, None)
+            self.created.pop(path, None)
+            self.table.removeRow(row)
+        self._update_import_button()
+        self._show_preview(self.table.currentRow())
+
+    def clear_files(self) -> None:
+        self.files.clear()
+        self.texts.clear()
+        self.created.clear()
+        self.table.setRowCount(0)
+        self._update_import_button()
+        self._show_preview(-1)
+
+    def _titles(self) -> list[tuple[Path, str]]:
+        return [(p, self.table.item(i, self.TITLE).text()) for i, p in enumerate(self.files)]
+
+    def _converted(self, row: int):
+        path = self.files[row]
+        title = self.table.item(row, self.TITLE).text()
+        return to_storage(self.texts[path], path.parent, title, link_targets(self._titles()))
+
+    def _show_preview(self, row: int) -> None:
+        if not 0 <= row < len(self.files):
+            self.preview.clear()
+            self.storage.clear()
             return
-        self.md_path, self.md_text = path, text
-        self.md_path_edit.setText(str(path))
-        self.title.setText(page_title(text, path.stem))
+        path = self.files[row]
         self.preview.setSearchPaths([str(path.parent)])  # so relative images show
-        self.preview.setMarkdown(text)
-        converted = self._refresh_storage()
-        self._log(f"Loaded {path.name}")
-        for warning in converted.warnings:
-            self._log(f"Warning: {warning}")
+        self.preview.setMarkdown(self.texts[path])
+        self.storage.setPlainText(self._converted(row).storage)
 
-    def _refresh_storage(self):
-        if not self.md_path:
-            return None
-        converted = to_storage(self.md_text, self.md_path.parent, self.title.text())
-        self.storage.setPlainText(converted.storage)
-        return converted
+    def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() == self.TITLE and item.row() == self.table.currentRow():
+            self._show_preview(item.row())
+
+    def _open_result(self, item: QTableWidgetItem) -> None:
+        url = self.created.get(self.files[item.row()])
+        if item.column() == self.RESULT and url:
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _pending(self) -> list[tuple[Path, str]]:
+        """Files not yet created: a re-run after fixing a failure skips the rest."""
+        return [(p, t) for p, t in self._titles() if p not in self.created]
+
+    def _update_import_button(self) -> None:
+        n = len(self._pending())
+        self.import_btn.setText("Create page" if n <= 1 else f"Create {n} pages")
 
     def _space_key(self) -> str:
         text = self.space.currentText().strip()
@@ -275,14 +370,17 @@ class MainWindow(QMainWindow):
         self._run(lambda _: list(client.spaces()), loaded)
 
     def run_import(self) -> None:
-        if not self.md_path:
-            QMessageBox.warning(self, "confluio", "Open a Markdown file first.")
+        files = self._pending()
+        if not files:
+            message = "Every page in the list has been created." if self.files else ""
+            QMessageBox.warning(self, "confluio", message or "Add some Markdown files first.")
             return
-        title, space_key = self.title.text().strip(), self._space_key()
-        if not title or not space_key:
-            QMessageBox.warning(self, "confluio", "Enter the page title and the space.")
+        space_key = self._space_key()
+        if not space_key:
+            QMessageBox.warning(self, "confluio", "Enter the space.")
             return
         try:
+            check_titles(files)
             parse_page_id(self.parent_page.text())
         except ValueError as e:
             QMessageBox.warning(self, "confluio", str(e))
@@ -290,23 +388,41 @@ class MainWindow(QMainWindow):
         client = self._client()
         if not client:
             return
+        what = f"the page '{files[0][1].strip()}'" if len(files) == 1 else f"{len(files)} pages"
         answer = QMessageBox.question(
-            self, "confluio", f"Create the page '{title}' in space {space_key} on {client.base}?"
+            self, "confluio", f"Create {what} in space {space_key} on {client.base}?"
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        path, parent = self.md_path, self.parent_page.text()
-        self._log(f"Creating '{title}' in {space_key}")
+        parent, pages = self.parent_page.text(), link_targets(self._titles())
+        self._log(f"Creating {what} in {space_key}")
         self._run(
-            lambda progress: import_markdown(client, path, space_key, title, parent, progress),
-            self._show_import_result,
+            lambda progress: import_files(client, files, space_key, parent, progress, pages),
+            self._show_import_results,
         )
 
-    def _show_import_result(self, result: ImportResult) -> None:
-        for warning in result.warnings:
-            self._log(f"Warning: {warning}")
-        images = f" with {result.attachments} images" if result.attachments else ""
-        self._log_link(f"Created '{result.title}'{images}: ", result.url)
+    def _show_import_results(self, results: list[ImportResult]) -> None:
+        rows = {p: i for i, p in enumerate(self.files)}
+        for result in results:
+            for warning in result.warnings:
+                self._log(f"Warning ({result.path.name}): {warning}")
+            row = rows.get(result.path)
+            if result.error:
+                self._log(f"{result.path.name}: {result.error}")
+                text = f"failed: {result.error}"
+            else:
+                self.created[result.path] = result.url
+                images = f" with {result.attachments} images" if result.attachments else ""
+                self._log_link(f"Created '{result.title}'{images}: ", result.url)
+                text = result.url
+            if row is not None:
+                item = self.table.item(row, self.RESULT)
+                item.setText(text)
+                item.setToolTip(text)
+        created = sum(1 for r in results if not r.error)
+        if len(results) > 1:
+            self._log(f"Created {created} of {len(results)} pages")
+        self._update_import_button()
 
     # --- plumbing ---------------------------------------------------------
 
@@ -315,16 +431,15 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:  # noqa: N802 (Qt override)
-        path = self._dropped_markdown(event)
-        if path:
-            self.open_markdown(path)
+        self.add_markdown(self._dropped_markdown(event))
 
     @staticmethod
-    def _dropped_markdown(event) -> Path | None:
-        for url in event.mimeData().urls():
-            if url.isLocalFile() and url.toLocalFile().lower().endswith(MARKDOWN_SUFFIXES):
-                return Path(url.toLocalFile())
-        return None
+    def _dropped_markdown(event) -> list[Path]:
+        return [
+            Path(url.toLocalFile())
+            for url in event.mimeData().urls()
+            if url.isLocalFile() and url.toLocalFile().lower().endswith(MARKDOWN_SUFFIXES)
+        ]
 
     def _run(self, job, on_success) -> None:
         if self.worker and self.worker.isRunning():

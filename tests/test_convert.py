@@ -75,3 +75,17 @@ def test_images(tmp_path: Path):
     assert '<ri:url ri:value="https://example.com/x.png?a=1&amp;b=2" />' in result.storage
     assert "[missing image: nope.png]" in result.storage
     assert len(result.warnings) == 2
+
+
+def test_links_to_batch_files_become_page_links(tmp_path):
+    other = tmp_path / "other page.md"
+    text = "[Other](other%20page.md#part) [web](https://x.y/a.md) [same](#top) [loose](loose.md)\n"
+    result = to_storage(text, tmp_path, pages={other.resolve(): "Other & more"})
+    well_formed(result.storage)
+    assert (
+        '<ac:link><ri:page ri:content-title="Other &amp; more" />'
+        "<ac:link-body>Other</ac:link-body></ac:link>"
+    ) in result.storage
+    assert '<a href="https://x.y/a.md">web</a>' in result.storage
+    assert '<a href="#top">same</a>' in result.storage
+    assert result.warnings == ["Link to loose.md left as is: that file isn't part of this import"]
