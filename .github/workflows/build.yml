@@ -1,0 +1,92 @@
+name: Build
+
+# Manual or on a version tag: macOS runners cost 10x minutes on private repos.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[build]"
+      - name: Version
+        run: echo "VERSION=$(python -c 'import confluio; print(confluio.__version__)')" >> "$GITHUB_ENV"
+
+      # One-folder build: what the installers ship (starts faster than one-file,
+      # which unpacks itself on every launch)
+      - run: pyinstaller --noconfirm --windowed --onedir --name confluio src/confluio/__main__.py
+      # One-file build: the portable download (Windows) and the Linux binary
+      - if: runner.os != 'macOS'
+        run: pyinstaller --noconfirm --windowed --onefile --name confluio --distpath onefile --workpath build-onefile src/confluio/__main__.py
+
+      - name: Windows installer
+        if: runner.os == 'Windows'
+        run: |
+          choco install innosetup --no-progress -y
+          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" //Q "//DAppVersion=$VERSION" installer/confluio.iss
+          mkdir -p out
+          mv "dist/confluio-setup-$VERSION.exe" out/
+          mv onefile/confluio.exe "out/confluio-portable-$VERSION.exe"
+      - name: Check the installer installs, runs and uninstalls
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Start-Process "out\confluio-setup-$env:VERSION.exe" -ArgumentList '/VERYSILENT','/CURRENTUSER','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          $app = "$env:LOCALAPPDATA\Programs\confluio"
+          if (-not (Test-Path "$app\confluio.exe")) { throw "confluio.exe not installed" }
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $p = Start-Process "$app\confluio.exe" -PassThru
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) { throw "confluio exited on start ($($p.ExitCode))" }
+          Stop-Process -Id $p.Id
+          Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait
+          Start-Sleep -Seconds 3
+          if (Test-Path "$app\confluio.exe") { throw "uninstall left confluio.exe behind" }
+
+      - name: macOS disk image
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dmg out
+          cp -R dist/confluio.app dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname "confluio $VERSION" -srcfolder dmg -ov -format UDZO "out/confluio-$VERSION.dmg"
+          hdiutil attach "out/confluio-$VERSION.dmg" -mountpoint /tmp/confluio-dmg
+          test -x /tmp/confluio-dmg/confluio.app/Contents/MacOS/confluio
+          hdiutil detach /tmp/confluio-dmg
+
+      - name: Linux binary
+        if: runner.os == 'Linux'
+        run: mkdir -p out && mv onefile/confluio "out/confluio-linux-$VERSION"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: confluio-${{ runner.os }}
+          path: out/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes artifacts/*
+        env:
+          GH_TOKEN: ${{ github.token }}

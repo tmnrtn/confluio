@@ -1,0 +1,136 @@
+import json
+
+import pytest
+import responses
+
+from confluio.client import ConfluenceClient, ConfluenceError, normalise_site, parse_page_id
+
+BASE = "https://acme.atlassian.net/wiki"
+
+
+def client():
+    return ConfluenceClient("acme", "me@example.com", "tok", sleep=lambda _: None)
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        "acme",
+        "acme.atlassian.net",
+        "https://acme.atlassian.net/",
+        " acme ",
+        "https://acme.atlassian.net/wiki/spaces/ENG/overview",
+        "acme/wiki",
+    ],
+)
+def test_normalise_site(given):
+    assert normalise_site(given) == "https://acme.atlassian.net"
+
+
+def test_normalise_site_rejects_empty():
+    with pytest.raises(ValueError):
+        normalise_site("  ")
+
+
+@pytest.mark.parametrize(
+    "given, expected",
+    [
+        ("", ""),
+        ("123", "123"),
+        (" https://acme.atlassian.net/wiki/spaces/ENG/pages/98765/My+Page ", "98765"),
+        ("https://acme.atlassian.net/wiki/pages/viewpage.action?pageId=555", "555"),
+    ],
+)
+def test_parse_page_id(given, expected):
+    assert parse_page_id(given) == expected
+
+
+def test_parse_page_id_rejects_other_text():
+    with pytest.raises(ValueError):
+        parse_page_id("My Page")
+
+
+@responses.activate
+def test_spaces_follow_next_links():
+    responses.get(
+        f"{BASE}/api/v2/spaces",
+        json={
+            "results": [{"key": "A"}],
+            "_links": {"next": "/wiki/api/v2/spaces?cursor=c2&limit=250"},
+        },
+    )
+    responses.get(f"{BASE}/api/v2/spaces", json={"results": [{"key": "B"}], "_links": {}})
+
+    assert [s["key"] for s in client().spaces()] == ["A", "B"]
+    assert "cursor=c2" in responses.calls[1].request.url
+
+
+@responses.activate
+def test_space_by_key_missing():
+    responses.get(f"{BASE}/api/v2/spaces", json={"results": []})
+    with pytest.raises(ConfluenceError, match="No space with key NOPE"):
+        client().space_by_key("NOPE")
+
+
+@responses.activate
+def test_create_page_body_and_url():
+    responses.post(
+        f"{BASE}/api/v2/pages",
+        json={"id": "42", "_links": {"base": BASE, "webui": "/spaces/ENG/pages/42/T"}},
+    )
+    c = client()
+    page = c.create_page("100", "T", "<p>x</p>", parent_id="7")
+
+    sent = json.loads(responses.calls[0].request.body)
+    assert sent == {
+        "spaceId": "100",
+        "status": "current",
+        "title": "T",
+        "body": {"representation": "storage", "value": "<p>x</p>"},
+        "parentId": "7",
+    }
+    assert c.page_url(page) == f"{BASE}/spaces/ENG/pages/42/T"
+    assert c.page_url({"id": "9"}) == f"{BASE}/pages/viewpage.action?pageId=9"
+
+
+@responses.activate
+def test_v2_error_message_is_surfaced():
+    responses.post(
+        f"{BASE}/api/v2/pages",
+        status=400,
+        json={
+            "errors": [
+                {
+                    "status": 400,
+                    "code": "BAD_REQUEST",
+                    "title": "A page with this title already exists",
+                }
+            ]
+        },
+    )
+    with pytest.raises(ConfluenceError, match="400 A page with this title already exists"):
+        client().create_page("1", "T", "")
+
+
+@responses.activate
+def test_upload_retries_after_429_with_the_same_bytes(tmp_path):
+    image = tmp_path / "a.png"
+    image.write_bytes(b"PNGDATA")
+    url = f"{BASE}/rest/api/content/42/child/attachment"
+    responses.post(url, status=429, headers={"Retry-After": "0"})
+    responses.post(url, json={"results": [{"id": "att1"}]})
+
+    client().upload_attachment("42", image, "a.png")
+
+    assert len(responses.calls) == 2
+    for call in responses.calls:
+        assert call.request.headers["X-Atlassian-Token"] == "no-check"
+        assert b"PNGDATA" in call.request.body
+        assert b'filename="a.png"' in call.request.body
+
+
+@responses.activate
+def test_auth_failure():
+    responses.get(f"{BASE}/rest/api/user/current", status=401)
+    with pytest.raises(ConfluenceError, match="Authentication failed"):
+        client().myself()
