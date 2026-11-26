@@ -39,7 +39,16 @@ from PySide6.QtWidgets import (
 from . import __version__, credentials
 from .client import ConfluenceClient, ConfluenceError, normalise_site, parse_page_id
 from .convert import MARKDOWN_SUFFIXES, page_title, to_storage
-from .importer import ImportResult, check_titles, import_files, link_targets, read_markdown
+from .exporter import ExportResult, export_pages
+from .importer import (
+    ImportResult,
+    check_targets,
+    check_titles,
+    exported_page,
+    import_files,
+    link_targets,
+    read_markdown,
+)
 
 TOKEN_URL = "https://id.atlassian.com/manage-profile/security/api-tokens"
 
@@ -75,7 +84,7 @@ class MainWindow(QMainWindow):
         self.worker: Worker | None = None
         self.files: list[Path] = []  # in table order
         self.texts: dict[Path, str] = {}
-        self.created: dict[Path, str] = {}  # page URL by file, once created
+        self.created: dict[Path, str] = {}  # page URL by file, once created or updated
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -83,6 +92,7 @@ class MainWindow(QMainWindow):
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self._import_tab(), "Import Markdown")
+        self.tabs.addTab(self._export_tab(), "Export pages")
 
         self.log = QTextBrowser(openExternalLinks=True)
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -129,6 +139,7 @@ class MainWindow(QMainWindow):
         self.email.setText(self.settings.value("email", ""))
         self.space.setEditText(self.settings.value("space", ""))
         self.parent_page.setText(self.settings.value("parent", ""))
+        self.export_folder.setText(self.settings.value("export_folder", ""))
         remember = self.settings.value("remember", False, type=bool)
         self.remember.setChecked(remember)
         if remember and self.site.text() and self.email.text():
@@ -139,6 +150,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("email", self.email.text().strip())
         self.settings.setValue("space", self._space_key())
         self.settings.setValue("parent", self.parent_page.text().strip())
+        self.settings.setValue("export_folder", self.export_folder.text().strip())
         self.settings.setValue("remember", self.remember.isChecked())
         site, email = self._site(), self.email.text().strip()
         if site and email:
@@ -172,16 +184,21 @@ class MainWindow(QMainWindow):
 
     # --- import -----------------------------------------------------------
 
-    FILE, TITLE, RESULT = range(3)
+    FILE, TITLE, PAGE, RESULT = range(4)
 
     def _import_tab(self) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
 
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["File", "Page title", "Result"])
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["File", "Page title", "Update page", "Result"])
+        self.table.horizontalHeaderItem(self.PAGE).setToolTip(
+            "Blank: create a new page. A page URL or id: replace that page's content.\n"
+            "Filled in for files exported from Confluence."
+        )
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(self.TITLE, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(self.PAGE, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(self.RESULT, QHeaderView.ResizeMode.Stretch)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(
@@ -190,8 +207,9 @@ class MainWindow(QMainWindow):
             | QAbstractItemView.EditTrigger.AnyKeyPressed
         )
         self.table.setToolTip(
-            "One page per file, created in this order. Double-click a title to edit it;\n"
-            "double-click a created page's link to open it."
+            "One page per file, sent in this order. Double-click a title to edit it;\n"
+            "double-click Update page to paste the URL of a page the file should replace;\n"
+            "double-click a sent page's link to open it."
         )
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.itemDoubleClicked.connect(self._open_result)
@@ -227,10 +245,16 @@ class MainWindow(QMainWindow):
         self.parent_page.setToolTip(
             "The new pages go under this one. Leave blank for the top of the space."
         )
+        self.overwrite = QCheckBox("Overwrite changes made in Confluence since a file was exported")
+        self.overwrite.setToolTip(
+            "Off: a page edited in Confluence after you exported it is left alone,\n"
+            "so those edits aren't lost. Export it again and redo yours instead."
+        )
         self.import_btn = QPushButton()
         self.import_btn.clicked.connect(self.run_import)
         form.addRow("Space", space_row)
         form.addRow("Parent page", self.parent_page)
+        form.addRow(self.overwrite)
         form.addRow(self.import_btn)
         layout.addLayout(form)
 
@@ -277,6 +301,7 @@ class MainWindow(QMainWindow):
             result.setFlags(result.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.table.setItem(row, self.FILE, name)
             self.table.setItem(row, self.TITLE, QTableWidgetItem(page_title(text, path.stem)))
+            self.table.setItem(row, self.PAGE, QTableWidgetItem(exported_page(text)))
             self.table.setItem(row, self.RESULT, result)
             first_new = row if first_new is None else first_new
         self.table.blockSignals(False)
@@ -311,6 +336,13 @@ class MainWindow(QMainWindow):
     def _titles(self) -> list[tuple[Path, str]]:
         return [(p, self.table.item(i, self.TITLE).text()) for i, p in enumerate(self.files)]
 
+    def _targets(self) -> dict[Path, str]:
+        """The page each file replaces, if any (a URL or id)."""
+        targets = {
+            p: self.table.item(i, self.PAGE).text().strip() for i, p in enumerate(self.files)
+        }
+        return {p: t for p, t in targets.items() if t}
+
     def _converted(self, row: int):
         path = self.files[row]
         title = self.table.item(row, self.TITLE).text()
@@ -322,6 +354,10 @@ class MainWindow(QMainWindow):
             self.storage.clear()
             return
         path = self.files[row]
+        try:  # the file may have been edited since it was added
+            self.texts[path] = read_markdown(path)
+        except (OSError, UnicodeDecodeError):
+            pass
         self.preview.setSearchPaths([str(path.parent)])  # so relative images show
         self.preview.setMarkdown(self.texts[path])
         self.storage.setPlainText(self._converted(row).storage)
@@ -329,6 +365,8 @@ class MainWindow(QMainWindow):
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() == self.TITLE and item.row() == self.table.currentRow():
             self._show_preview(item.row())
+        if item.column() == self.PAGE:
+            self._update_import_button()
 
     def _open_result(self, item: QTableWidgetItem) -> None:
         url = self.created.get(self.files[item.row()])
@@ -340,8 +378,15 @@ class MainWindow(QMainWindow):
         return [(p, t) for p, t in self._titles() if p not in self.created]
 
     def _update_import_button(self) -> None:
-        n = len(self._pending())
-        self.import_btn.setText("Create page" if n <= 1 else f"Create {n} pages")
+        pending, targets = self._pending(), self._targets()
+        updates = sum(1 for p, _ in pending if p in targets)
+        creates = len(pending) - updates
+        if not updates:
+            self.import_btn.setText("Create page" if creates <= 1 else f"Create {creates} pages")
+        elif not creates:
+            self.import_btn.setText("Update page" if updates == 1 else f"Update {updates} pages")
+        else:
+            self.import_btn.setText(f"Create {_pages(creates)}, update {_pages(updates)}")
 
     def _space_key(self) -> str:
         text = self.space.currentText().strip()
@@ -375,29 +420,43 @@ class MainWindow(QMainWindow):
             message = "Every page in the list has been created." if self.files else ""
             QMessageBox.warning(self, "confluio", message or "Add some Markdown files first.")
             return
-        space_key = self._space_key()
-        if not space_key:
-            QMessageBox.warning(self, "confluio", "Enter the space.")
-            return
+        targets = self._targets()
         try:
             check_titles(files)
+            updates = check_targets(files, targets)
             parse_page_id(self.parent_page.text())
         except ValueError as e:
             QMessageBox.warning(self, "confluio", str(e))
             return
+        creates = [title.strip() for path, title in files if path not in updates]
+        space_key = self._space_key()
+        if creates and not space_key:
+            QMessageBox.warning(self, "confluio", "Enter the space for the new pages.")
+            return
         client = self._client()
         if not client:
             return
-        what = f"the page '{files[0][1].strip()}'" if len(files) == 1 else f"{len(files)} pages"
+        actions = []
+        if creates:
+            what = f"the page '{creates[0]}'" if len(creates) == 1 else _pages(len(creates))
+            actions.append(f"create {what} in space {space_key}")
+        if updates:
+            titles = [title.strip() for path, title in files if path in updates]
+            what = f"the page '{titles[0]}'" if len(titles) == 1 else _pages(len(titles))
+            actions.append(f"replace the content of {what}")
+        summary = " and ".join(actions)
         answer = QMessageBox.question(
-            self, "confluio", f"Create {what} in space {space_key} on {client.base}?"
+            self, "confluio", f"{summary[0].upper()}{summary[1:]} on {client.base}?"
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
         parent, pages = self.parent_page.text(), link_targets(self._titles())
-        self._log(f"Creating {what} in {space_key}")
+        overwrite = self.overwrite.isChecked()
+        self._log(f"Going to {summary}")
         self._run(
-            lambda progress: import_files(client, files, space_key, parent, progress, pages),
+            lambda progress: import_files(
+                client, files, space_key, parent, progress, pages, targets, overwrite
+            ),
             self._show_import_results,
         )
 
@@ -413,16 +472,121 @@ class MainWindow(QMainWindow):
             else:
                 self.created[result.path] = result.url
                 images = f" with {result.attachments} images" if result.attachments else ""
-                self._log_link(f"Created '{result.title}'{images}: ", result.url)
+                done = (
+                    f"Updated '{result.title}' to version {result.version}"
+                    if (result.updated)
+                    else f"Created '{result.title}'"
+                )
+                self._log_link(f"{done}{images}: ", result.url)
                 text = result.url
             if row is not None:
                 item = self.table.item(row, self.RESULT)
                 item.setText(text)
                 item.setToolTip(text)
-        created = sum(1 for r in results if not r.error)
+        sent = sum(1 for r in results if not r.error)
         if len(results) > 1:
-            self._log(f"Created {created} of {len(results)} pages")
+            self._log(f"Sent {sent} of {len(results)} pages")
         self._update_import_button()
+
+    # --- export -----------------------------------------------------------
+
+    def _export_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        intro = QLabel(
+            "Save pages as Markdown, to edit them (by hand or with an AI assistant) and "
+            "send them back from <b>Import Markdown</b>, where each file updates the page it "
+            "came from. What Markdown can't express is kept as <code>{=confluence}</code> "
+            "markup; leave it as it is."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        form = QFormLayout()
+        self.export_pages = QPlainTextEdit()
+        self.export_pages.setPlaceholderText("Page URLs or ids, one per line")
+        self.export_pages.setMaximumHeight(120)
+        form.addRow("Pages", self.export_pages)
+        self.export_folder = QLineEdit(placeholderText="Folder to save the Markdown files in")
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(self.choose_export_folder)
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(self.export_folder)
+        folder_row.addWidget(browse)
+        form.addRow("Folder", folder_row)
+        self.export_replace = QCheckBox("Replace files already in the folder")
+        self.export_replace.setToolTip(
+            "Off: a page whose file is already there is skipped, so edits you haven't\n"
+            "sent back yet aren't lost."
+        )
+        self.export_to_import = QCheckBox("Add the files to Import Markdown, ready to send back")
+        self.export_to_import.setChecked(True)
+        form.addRow(self.export_replace)
+        form.addRow(self.export_to_import)
+        self.export_btn = QPushButton("Export")
+        self.export_btn.clicked.connect(self.run_export)
+        form.addRow(self.export_btn)
+        layout.addLayout(form)
+        layout.addStretch()
+        return tab
+
+    def choose_export_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Export to", self.export_folder.text())
+        if folder:
+            self.export_folder.setText(folder)
+
+    def run_export(self) -> None:
+        pages = [line.strip() for line in self.export_pages.toPlainText().splitlines()]
+        pages = [p for p in pages if p]
+        folder = self.export_folder.text().strip()
+        if not pages:
+            QMessageBox.warning(self, "confluio", "Enter the URL of a page to export.")
+            return
+        if not folder:
+            QMessageBox.warning(self, "confluio", "Choose the folder to export to.")
+            return
+        try:
+            for page in pages:
+                parse_page_id(page)
+        except ValueError as e:
+            QMessageBox.warning(self, "confluio", str(e))
+            return
+        client = self._client()
+        if not client:
+            return
+        replace = self.export_replace.isChecked()
+        self._log(f"Exporting {_pages(len(pages))} to {folder}")
+        self._run(
+            lambda progress: export_pages(client, pages, Path(folder), replace, progress),
+            self._show_export_results,
+        )
+
+    def _show_export_results(self, results: list[ExportResult]) -> None:
+        saved = []
+        for result in results:
+            name = f"'{result.title}'" if result.title else result.page
+            if result.error:
+                self._log(f"{name}: {result.error}")
+                continue
+            for warning in result.warnings:
+                self._log(f"Warning ({result.path.name}): {warning}")
+            details = [f"{result.images} images"] if result.images else []
+            if result.raw:
+                details.append(f"{result.raw} parts kept as Confluence markup")
+            extra = f" ({', '.join(details)})" if details else ""
+            self._log_link(
+                f"Exported {name}{extra}: ", QUrl.fromLocalFile(str(result.path)).toString()
+            )
+            saved.append(result.path)
+        if len(results) > 1:
+            self._log(f"Exported {len(saved)} of {len(results)} pages")
+        if saved and self.export_to_import.isChecked():
+            for path in saved:  # a fresh export replaces the file's old row
+                if path in self.files:
+                    row = self.files.index(path)
+                    self.files.pop(row)
+                    self.created.pop(path, None)
+                    self.table.removeRow(row)
+            self.add_markdown(saved)
 
     # --- plumbing ---------------------------------------------------------
 
@@ -461,7 +625,7 @@ class MainWindow(QMainWindow):
         self.progress.setValue(done)
 
     def _set_busy(self, busy: bool) -> None:
-        for button in (self.test_btn, self.load_spaces_btn, self.import_btn):
+        for button in (self.test_btn, self.load_spaces_btn, self.import_btn, self.export_btn):
             button.setEnabled(not busy)
         self.progress.setVisible(busy)
         self.progress.setRange(0, 0)
@@ -478,6 +642,10 @@ class MainWindow(QMainWindow):
         if self.worker and self.worker.isRunning():
             self.worker.wait(5000)
         super().closeEvent(event)
+
+
+def _pages(n: int) -> str:
+    return "1 page" if n == 1 else f"{n} pages"
 
 
 def main() -> int:

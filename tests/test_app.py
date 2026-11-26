@@ -13,7 +13,7 @@ def test_main_window_imports_several_files(qapp, tmp_path):
     faq.write_text("Questions\n")
     window = MainWindow()
     try:
-        assert window.tabs.count() == 1
+        assert window.tabs.count() == 2
         window.add_markdown([guide, faq, guide])  # a repeat is skipped
         assert [p.name for p in window.files] == ["faq.md", "guide.md"]  # sorted by name
         assert [t for _, t in window._titles()] == ["faq", "Setup guide"]
@@ -54,6 +54,61 @@ def test_main_window_imports_several_files(qapp, tmp_path):
         assert window._space_key() == "ENG"
         window.space.setEditText("OPS")
         assert window._space_key() == "OPS"
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
+def test_exported_files_are_ready_to_update(qapp, tmp_path):
+    from PySide6.QtCore import QSettings
+
+    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path))
+
+    from confluio.app import MainWindow
+    from confluio.exporter import ExportResult
+    from confluio.importer import ImportResult
+
+    url = "https://acme.atlassian.net/wiki/spaces/ENG/pages/42/Plan"
+    plan = tmp_path / "Plan.md"
+    plan.write_text(f"---\ntitle: Plan\nconfluence_page_id: 42\nconfluence_url: {url}\n---\nx\n")
+    new = tmp_path / "new.md"
+    new.write_text("# New\n")
+    window = MainWindow()
+    try:
+        window._show_export_results(
+            [ExportResult("42", "Plan", plan, raw=2), ExportResult("9", error="404 Not found")]
+        )
+        log = window.log.toPlainText()
+        assert "Exported 'Plan' (2 parts kept as Confluence markup)" in log
+        assert "9: 404 Not found" in log
+        assert window.files == [plan]
+        assert window.table.item(0, window.PAGE).text() == url
+        assert window.import_btn.text() == "Update page"
+
+        window.add_markdown([new])
+        assert window.import_btn.text() == "Create 1 page, update 1 page"
+        assert window.files == [plan, new]
+        window.table.item(1, window.PAGE).setText("123")
+        assert window.import_btn.text() == "Update 2 pages"
+
+        plan.write_text("---\ntitle: Plan\n---\nedited on disk\n")
+        window.table.setCurrentCell(0, window.TITLE)
+        assert "edited on disk" in window.storage.toPlainText()
+
+        window._show_import_results(
+            [ImportResult(plan, "Plan", page_id="42", url=url, updated=True, version=8)]
+        )
+        assert "Updated 'Plan' to version 8" in window.log.toPlainText()
+        assert window.import_btn.text() == "Update page"  # new.md, into page 123
+        window.table.item(1, window.PAGE).setText("")
+        assert window.import_btn.text() == "Create page"
+
+        # exporting again replaces the row, ready to send again
+        window._show_export_results([ExportResult("42", "Plan", plan)])
+        assert window.files == [new, plan]
+        assert window._pending() == [(new, "New"), (plan, "Plan")]
     finally:
         window.close()
         window.deleteLater()

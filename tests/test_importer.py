@@ -138,3 +138,77 @@ def test_batch_links_pages_and_carries_on_after_a_failure(tmp_path):
         "Link to gone.md left as is: that file isn't part of this import"
     ]
     assert seen == [(0, 3), (1, 3), (2, 3), (3, 3)]
+
+
+def exported(tmp_path, version="7", site="https://acme.atlassian.net"):
+    path = tmp_path / "page.md"
+    path.write_bytes(
+        (
+            f"---\r\ntitle: Page\r\nconfluence_page_id: 42\r\nconfluence_version: {version}\r\n"
+            f"confluence_url: {site}/wiki/spaces/ENG/pages/42/Page\r\n---\r\n\r\nNew text\r\n"
+        ).encode()
+    )
+    return path
+
+
+@responses.activate
+def test_page_changed_since_export_is_left_alone(tmp_path):
+    path = exported(tmp_path, version="5")
+    responses.get(f"{BASE}/api/v2/pages/42", json={"id": "42", "version": {"number": 7}})
+
+    [result] = import_files(client(), [(path, "Page")], targets={path: "42"})
+
+    assert "changed in Confluence since this file was exported (version 5, now 7)" in (result.error)
+    assert not any(c.request.method == "PUT" for c in responses.calls)
+
+
+@responses.activate
+def test_overwrite_replaces_a_changed_page_and_keeps_line_endings(tmp_path):
+    path = exported(tmp_path, version="5")
+    responses.get(f"{BASE}/api/v2/pages/42", json={"id": "42", "version": {"number": 7}})
+    responses.put(f"{BASE}/api/v2/pages/42", json={"id": "42", "version": {"number": 8}})
+
+    [result] = import_files(client(), [(path, "Page")], targets={path: "42"}, overwrite=True)
+
+    assert result.error == ""
+    assert json.loads(responses.calls[1].request.body)["version"]["number"] == 8
+    text = path.read_bytes().decode()
+    assert "confluence_version: 8\r\n" in text
+    assert "\n" not in text.replace("\r\n", "")
+
+
+@responses.activate
+def test_file_from_another_site_is_refused(tmp_path):
+    path = exported(tmp_path, site="https://other.atlassian.net")
+    responses.get(f"{BASE}/api/v2/pages/42", json={"id": "42", "version": {"number": 7}})
+
+    [result] = import_files(client(), [(path, "Page")], targets={path: "42"})
+
+    assert "came from https://other.atlassian.net" in result.error
+
+
+@responses.activate
+def test_any_file_can_replace_a_page_given_its_url(doc):
+    responses.get(f"{BASE}/api/v2/pages/9", json={"id": "9", "version": {"number": 3}})
+    responses.put(f"{BASE}/api/v2/pages/9", json={"id": "9", "version": {"number": 4}})
+    responses.get(f"{BASE}/api/v2/pages/9/attachments", json={"results": []})
+    responses.put(f"{BASE}/rest/api/content/9/child/attachment", json={"results": []})
+
+    [result] = import_files(
+        client(), [(doc, "Notes")], targets={doc: f"{BASE}/spaces/ENG/pages/9/Old"}
+    )
+
+    assert (result.error, result.version, result.attachments) == ("", 4, 1)
+    assert "confluence" not in doc.read_text()  # a plain file isn't changed
+
+
+def test_bad_batches_are_refused_before_any_request(tmp_path):
+    a, b = tmp_path / "a.md", tmp_path / "b.md"
+    a.write_text("x")
+    b.write_text("```{=confluence}\n<ac:structured-macro>\n```\n")
+    with pytest.raises(ValueError, match="would update the same page"):
+        import_files(client(), [(a, "A"), (b, "B")], targets={a: "1", b: "1"})
+    with pytest.raises(ValueError, match="b.md: the markup isn't well-formed"):
+        import_files(client(), [(a, "A"), (b, "B")], targets={a: "1", b: "2"})
+    with pytest.raises(ValueError, match="Enter the space"):
+        import_files(client(), [(a, "A")])

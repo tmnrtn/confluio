@@ -10,6 +10,9 @@ for Jira; the same token works for both.
   a parent page, and create them: one page per file. Images the files
   reference are uploaded as page attachments, and links between the files
   become links between their pages.
+- **Export pages** as Markdown, edit them (by hand, or with an AI assistant),
+  and send them back: each exported file **updates the page it came from**,
+  as a new version. Any Markdown file can also replace an existing page.
 
 The token is stored only if you tick *Remember token*, and then in the OS
 credential store (Windows Credential Manager, macOS Keychain, Secret Service
@@ -44,7 +47,8 @@ python -m venv .venv
 | **Files** | **Add files…** (select several at once) or drop them on the window. They're listed, and created, in file-name order. **Remove** / **Clear** take them off the list. |
 | **Page title** | Suggested from each file: a front matter `title:`, else a `#` heading that opens the file, else the file name. Double-click to edit. A leading `#` heading that matches the title is left out of the body, since Confluence shows the title above it. Two files can't share a title. |
 | **Space** | Type the space key, or **Load spaces** to pick from the ones you can see. |
-| **Parent page** | Optional. Paste the parent's URL (or its id). It must be in the same space. Every page in the batch goes under it; blank puts them at the top of the space. |
+| **Update page** | Blank creates a new page. A page's URL (or id) replaces that page's title and content instead, as a new version; it stays where it is, so space and parent don't apply. Filled in for files exported from Confluence (see below). Double-click to edit. |
+| **Parent page** | Optional. Paste the parent's URL (or its id). It must be in the same space. Every new page in the batch goes under it; blank puts them at the top of the space. |
 
 Select a file to see its **Preview**, and in **Storage format** exactly what
 will be sent.
@@ -65,12 +69,15 @@ What converts:
 | `![alt](https://…)` | shown from the URL |
 | `[text](other.md)`, when `other.md` is in the same import | a link to that file's page (any `#section` is dropped) |
 | YAML front matter | removed (its `title:` is used) |
+| `- [ ] to do` / `- [x] done` (every item of the list) | a task list |
+| `` `<ac:…>…</ac:…>`{=confluence} ``, or a ` ```{=confluence} ` block | passed through as Confluence storage format (what an export writes for things Markdown can't express) |
+| `[text](<confluence-page:KEY:Page title#anchor>)` | a link to that page (space key and anchor optional) |
+| `![alt](shot.png){width=400 align=center}` | an image with those settings |
 
 Not (yet) converted:
 
 - **Raw HTML** in the Markdown is shown as text. Confluence rejects a page
   whose markup isn't well-formed XML, and arbitrary HTML often isn't.
-- **Task lists** (`- [ ]`) stay as plain list items.
 - **Links to `.md` files that aren't in the import** are kept as written, so
   they won't resolve in Confluence; the log lists them.
 - **Folders**: pages are created side by side under one parent, not nested to
@@ -79,7 +86,78 @@ Not (yet) converted:
   Confluence; rename and retry.
 
 Image uploads happen after the page is created; if one fails, the page is kept
-and the log says which image is missing.
+and the log says which image is missing. When updating a page, an image whose
+name and size match an attachment already on the page isn't uploaded again; a
+changed one becomes a new version of that attachment.
+
+## Exporting and updating pages
+
+On **Export pages**, paste one or more page URLs, choose a folder and press
+**Export**. Each page becomes `<title>.md`, with the images it shows saved in
+`<title>.assets/`. With *Add the files to Import Markdown* ticked they're put
+straight on the import list, each set to update its page.
+
+Edit the files, then press **Update** on **Import Markdown**. The preview
+re-reads a file whenever you select it, so you see your latest edits.
+
+The front matter records where the file came from:
+
+```yaml
+---
+title: "Release plan"
+confluence_page_id: 123456
+confluence_version: 7
+confluence_url: https://acme.atlassian.net/wiki/spaces/ENG/pages/123456/Release+plan
+---
+```
+
+- **Someone edited the page since?** If the page is no longer at the
+  exported version, the update is refused so their edits aren't lost.
+  Export again and redo yours, or tick *Overwrite changes made in Confluence*.
+- After an update, the file's `confluence_version` moves on to the new
+  version, so you can edit and update again without re-exporting.
+- A file exported from one site is refused if you're connected to another:
+  the same page id there is a different page.
+- Change `title:` (or the title in the list) to rename the page.
+- Export doesn't overwrite a file already in the folder (it may hold edits
+  not yet sent) unless you tick *Replace files already in the folder*.
+
+What Markdown can say is written as Markdown: headings, paragraphs,
+emphasis, lists, quotes, links, code blocks, images, task lists, links to
+pages, and tables with a header row and plain-text cells (column widths
+aren't kept). Everything else is **kept as Confluence markup** in Pandoc's
+raw syntax, so it comes back unchanged: info panels, expand sections,
+layouts, mentions, status lozenges, dates, emoji, coloured or underlined
+text, inline comments, merged-cell tables and other macros. Where such an
+element holds ordinary content (a panel's body, a layout column, coloured
+words), only its tags are raw and the content between is Markdown you can
+edit:
+
+````markdown
+```{=confluence}
+<ac:structured-macro ac:name="info">
+<ac:rich-text-body>
+```
+
+This panel's text is **Markdown**, ask `<ac:link><ri:user ri:account-id="557058:…" /></ac:link>`{=confluence}
+
+```{=confluence}
+</ac:rich-text-body>
+</ac:structured-macro>
+```
+````
+
+Leave the `{=confluence}` parts as they are, or keep them well-formed XML if
+you change them (a tag opened in one must be closed in another); a file
+whose markup no longer fits together is refused before anything is sent.
+When editing with an AI assistant, tell it so.
+
+Each export is checked by converting it straight back: if the text wouldn't
+come back the same, the log says so.
+
+Limits: one page per file (child pages aren't exported with their parent);
+images kept as Confluence markup, such as those inside a merged-cell table,
+aren't downloaded, so they only work when updating the page they're on.
 
 ## Development
 
@@ -94,5 +172,5 @@ publishes them as a release:
 
 ```bash
 # bump __version__ in src/confluio/__init__.py and version in pyproject.toml
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.3.0 && git push origin v0.3.0
 ```

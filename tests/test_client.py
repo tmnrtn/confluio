@@ -134,3 +134,49 @@ def test_auth_failure():
     responses.get(f"{BASE}/rest/api/user/current", status=401)
     with pytest.raises(ConfluenceError, match="Authentication failed"):
         client().myself()
+
+
+@responses.activate
+def test_update_page_sends_the_next_version():
+    responses.put(f"{BASE}/api/v2/pages/42", json={"id": "42", "version": {"number": 8}})
+
+    client().update_page("42", "T", "<p>x</p>", 8, "why")
+
+    assert json.loads(responses.calls[0].request.body) == {
+        "id": "42",
+        "status": "current",
+        "title": "T",
+        "body": {"representation": "storage", "value": "<p>x</p>"},
+        "version": {"number": 8, "message": "why"},
+    }
+
+
+@responses.activate
+def test_page_body_and_attachment_download():
+    responses.get(f"{BASE}/api/v2/pages/42", json={"id": "42"})
+    responses.get(
+        f"{BASE}/api/v2/pages/42/attachments",
+        json={
+            "results": [{"title": "a.png", "downloadLink": "/download/attachments/42/a.png?v=1"}]
+        },
+    )
+    responses.get(f"{BASE}/download/attachments/42/a.png", body=b"PNG")
+    c = client()
+
+    c.page("42", body=True)
+    [attachment] = c.attachments("42")
+
+    assert "body-format=storage" in responses.calls[0].request.url
+    assert c.download(attachment) == b"PNG"
+    assert responses.calls[2].request.url.endswith("/download/attachments/42/a.png?v=1")
+
+
+@responses.activate
+def test_replacing_an_attachment_uses_put(tmp_path):
+    image = tmp_path / "a.png"
+    image.write_bytes(b"PNG")
+    responses.put(f"{BASE}/rest/api/content/42/child/attachment", json={"results": []})
+
+    client().upload_attachment("42", image, "a.png", replace=True)
+
+    assert responses.calls[0].request.method == "PUT"

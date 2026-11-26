@@ -15,7 +15,7 @@ from typing import Any
 
 import requests
 
-SPACES_PAGE_SIZE = 250  # v2's maximum
+PAGE_SIZE = 250  # v2's maximum
 
 
 class ConfluenceError(Exception):
@@ -105,13 +105,16 @@ class ConfluenceClient:
     def myself(self) -> dict:
         return self._request("GET", "rest/api/user/current")
 
-    def spaces(self) -> Iterator[dict]:
-        """Every space the user can see, following the cursor links."""
-        path: str | None = f"api/v2/spaces?limit={SPACES_PAGE_SIZE}&status=current"
+    def _paged(self, path: str | None) -> Iterator[dict]:
+        """Every result of a v2 list, following the cursor links."""
         while path:
             page = self._request("GET", path)
             yield from page.get("results", [])
             path = (page.get("_links") or {}).get("next")
+
+    def spaces(self) -> Iterator[dict]:
+        """Every space the user can see."""
+        return self._paged(f"api/v2/spaces?limit={PAGE_SIZE}&status=current")
 
     def space_by_key(self, key: str) -> dict:
         found = self._request("GET", "api/v2/spaces", params={"keys": key}).get("results", [])
@@ -119,8 +122,10 @@ class ConfluenceClient:
             raise ConfluenceError(f"No space with key {key}, or you can't see it")
         return found[0]
 
-    def page(self, page_id: str) -> dict:
-        return self._request("GET", f"api/v2/pages/{page_id}")
+    def page(self, page_id: str, body: bool = False) -> dict:
+        """A page; with body, its content too, in page["body"]["storage"]["value"]."""
+        params = {"body-format": "storage"} if body else None
+        return self._request("GET", f"api/v2/pages/{page_id}", params=params)
 
     def create_page(self, space_id: str, title: str, storage: str, parent_id: str = "") -> dict:
         body: dict[str, Any] = {
@@ -133,12 +138,40 @@ class ConfluenceClient:
             body["parentId"] = parent_id
         return self._request("POST", "api/v2/pages", json=body)
 
-    def upload_attachment(self, page_id: str, path: Path, filename: str) -> dict:
+    def update_page(
+        self, page_id: str, title: str, storage: str, version: int, message: str = ""
+    ) -> dict:
+        """Replace a page's title and content. version is the new version's
+        number, one more than the current one; Confluence refuses (409) if
+        the page has moved on meanwhile."""
+        body = {
+            "id": page_id,
+            "status": "current",
+            "title": title,
+            "body": {"representation": "storage", "value": storage},
+            "version": {"number": version, "message": message},
+        }
+        return self._request("PUT", f"api/v2/pages/{page_id}", json=body)
+
+    def attachments(self, page_id: str) -> Iterator[dict]:
+        return self._paged(f"api/v2/pages/{page_id}/attachments?limit={PAGE_SIZE}")
+
+    def download(self, attachment: dict) -> bytes:
+        """An attachment's file, from its downloadLink (relative to /wiki)."""
+        resp = self._send("GET", attachment["downloadLink"])
+        _raise_for(resp)
+        return resp.content
+
+    def upload_attachment(
+        self, page_id: str, path: Path, filename: str, replace: bool = False
+    ) -> dict:
+        """Attach a file to a page. replace allows a file of the same name
+        already there, which gets a new version; otherwise that's refused."""
         mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
         # read up front: a 429 retry has to send the same bytes again
         content = path.read_bytes()
         return self._request(
-            "POST",
+            "PUT" if replace else "POST",
             f"rest/api/content/{page_id}/child/attachment",
             headers={"X-Atlassian-Token": "no-check"},
             files={"file": (filename, content, mime)},
