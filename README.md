@@ -179,7 +179,8 @@ on the way:
 - Layout columns sit side by side; tables span the page width (column widths
   set in Confluence aren't kept) and keep highlighted cells.
 - Expand sections are shown open.
-- Images are shrunk to fit the page if they're wider. Images from other sites
+- Images are shrunk to fit the page if they're wider. SVG drawings (such as
+  diagrams from Napkin AI) are drawn at print resolution, so they stay sharp. Images from other sites
   are fetched too, without your credentials, which only go to your Confluence
   site. One that can't be fetched shows its description instead, and the log
   says which.
@@ -201,5 +202,5 @@ publishes them as a release:
 
 ```bash
 # bump __version__ in src/confluio/__init__.py and version in pyproject.toml
-git tag v0.4.0 && git push origin v0.4.0
+git tag v0.4.1 && git push origin v0.4.1
 ```

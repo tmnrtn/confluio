@@ -12,11 +12,14 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import requests
 
 PAGE_SIZE = 250  # v2's maximum
+
+# How a page links an attachment (or a thumbnail of it): page id, file name
+_DOWNLOAD_PATH = re.compile(r"/wiki/download/(?:attachments|thumbnails)/(\d+)/([^/]+)")
 
 
 class ConfluenceError(Exception):
@@ -86,6 +89,7 @@ class ConfluenceClient:
         self.session.headers.update({"Accept": "application/json"})
         self.max_retries = max_retries
         self._sleep = sleep
+        self._attachments: dict[str, dict[str, dict]] = {}  # by page id, then file name
 
     def _send(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         """Send a request to a path under /wiki/, backing off and retrying while
@@ -150,14 +154,28 @@ class ConfluenceClient:
 
     def fetch(self, url: str) -> bytes:
         """A file the page shows, from a URL. Signed in on this site; any other
-        site is asked without the credentials, which are only for this one."""
+        site is asked without the credentials, which are only for this one.
+
+        Pages link their attachments as /wiki/download/attachments/<page>/<file>,
+        which is for browsers: it refuses an API token (401). Those are
+        downloaded through the REST API instead."""
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https"):
             raise ConfluenceError(f"Can't fetch {url}")
-        if f"{parts.scheme}://{parts.netloc}" == self.base:
-            resp = self.session.get(url, timeout=60)
-        else:
+        if f"{parts.scheme}://{parts.netloc}" != self.base:
             resp = requests.get(url, timeout=60)
+            _raise_for(resp)
+            return resp.content
+        match = _DOWNLOAD_PATH.fullmatch(parts.path)
+        if match:
+            page_id, filename = match[1], unquote(match[2])
+            if page_id not in self._attachments:
+                self._attachments[page_id] = {a.get("title"): a for a in self.attachments(page_id)}
+            attachment = self._attachments[page_id].get(filename)
+            if attachment is None:
+                raise ConfluenceError(f"{filename} isn't attached to page {page_id}")
+            return self.download(attachment)
+        resp = self._send("GET", url.removeprefix(self.base))
         _raise_for(resp)
         return resp.content
 

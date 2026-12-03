@@ -5,7 +5,7 @@ import responses
 
 from confluio.client import ConfluenceClient
 from confluio.exporter import export_pages
-from confluio.pdf import parse_html, printable
+from confluio.pdf import parse_html, printable, svg_for_qt
 
 BASE = "https://acme.atlassian.net/wiki"
 SITE = "https://acme.atlassian.net"
@@ -178,7 +178,13 @@ def test_export_writes_a_pdf(qapp, tmp_path):
             "_links": {"base": BASE, "webui": "/spaces/ENG/pages/42/Release"},
         },
     )
-    responses.get(f"{BASE}/download/attachments/42/a.png", body=_png())
+    # the page links /wiki/download/..., which refuses API tokens: the file
+    # comes through the REST API instead
+    responses.get(
+        f"{BASE}/api/v2/pages/42/attachments",
+        json={"results": [{"title": "a.png", "downloadLink": "/rest/api/content/42/a/download"}]},
+    )
+    responses.get(f"{BASE}/rest/api/content/42/a/download", body=_png())
     responses.get("https://elsewhere.example/b.png", status=404)
 
     [result] = export_pages(client(), ["42"], tmp_path, pdf=True)
@@ -194,7 +200,7 @@ def test_export_writes_a_pdf(qapp, tmp_path):
     ]
     # the API token goes to the Confluence site only
     auth = {c.request.url: "Authorization" in c.request.headers for c in responses.calls}
-    assert auth[f"{BASE}/download/attachments/42/a.png"]
+    assert auth[f"{BASE}/rest/api/content/42/a/download"]
     assert not auth["https://elsewhere.example/b.png"]
 
 
@@ -210,3 +216,47 @@ def test_pdf_export_leaves_an_existing_file_alone(qapp, tmp_path):
 
     assert "Notes.pdf is already in the folder" in result.error
     assert (tmp_path / "Notes.pdf").read_bytes() == b"old"
+
+
+def test_svg_lines_are_placed_where_qt_can_draw_them():
+    svg = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">'
+        b'<text transform="translate(100, 20)" font-size="20px" fill="#333">'
+        b'<tspan x="-90" y="10" dominant-baseline="ideographic">First line</tspan>'
+        b'<tspan x="-90" y="34" dominant-baseline="ideographic">Second &amp; last</tspan>'
+        b'</text><text x="5" y="90">plain</text></svg>'
+    )
+    out = svg_for_qt(svg).decode()
+    assert "<tspan" not in out
+    assert (
+        '<text transform="translate(100, 20)" font-size="20px" fill="#333" x="-90" y="6">'
+        "First line</text>"
+    ) in out
+    assert 'x="-90" y="30">Second &amp; last</text>' in out
+    assert '<text x="5" y="90">plain</text>' in out
+    assert out.index("First") < out.index("Second") < out.index("plain")
+
+
+def test_svg_left_alone_when_nothing_needs_moving():
+    plain = b'<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="2">a</text></svg>'
+    assert svg_for_qt(plain) == plain
+    assert svg_for_qt(b"not xml <") == b"not xml <"
+    per_glyph = (
+        b'<svg xmlns="http://www.w3.org/2000/svg">'
+        b'<text><tspan x="1 2" y="3">ab</tspan></text></svg>'
+    )
+    assert svg_for_qt(per_glyph) == per_glyph
+
+
+def test_svg_is_drawn_at_print_resolution(qapp):
+    from confluio.pdf import _decode
+
+    svg = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">'
+        b'<rect width="100" height="50" fill="red"/></svg>'
+    )
+    picture, shown = _decode(svg, 200, 642)
+    assert shown == 200
+    assert (picture.width(), picture.height()) == (600, 300)  # 3x, for print
+    picture, shown = _decode(_png(), None, 642)
+    assert (picture.width(), shown) == (2000, 642)  # a photo shrinks to fit the page

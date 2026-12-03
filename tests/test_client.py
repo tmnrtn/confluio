@@ -213,3 +213,27 @@ def test_fetch_sends_the_token_to_this_site_only():
     assert "Authorization" not in responses.calls[1].request.headers
     with pytest.raises(ConfluenceError):
         client().fetch("file:///etc/passwd")
+
+
+@responses.activate
+def test_fetch_gets_attachments_through_the_rest_api():
+    responses.get(
+        f"{BASE}/api/v2/pages/42/attachments",
+        json={
+            "results": [
+                {
+                    "title": "a b.svg",
+                    "downloadLink": "/rest/api/content/42/child/attachment/1/download",
+                }
+            ]
+        },
+    )
+    responses.get(f"{BASE}/rest/api/content/42/child/attachment/1/download", body=b"<svg/>")
+    c = client()
+
+    url = f"{BASE}/download/attachments/42/a%20b.svg?version=1&api=v2"
+    assert c.fetch(url) == b"<svg/>"
+    assert c.fetch(url.replace("attachments", "thumbnails")) == b"<svg/>"
+    assert len([r for r in responses.calls if "attachments?" in r.request.url]) == 1  # cached
+    with pytest.raises(ConfluenceError, match="gone.png isn't attached to page 42"):
+        c.fetch(f"{BASE}/download/attachments/42/gone.png")

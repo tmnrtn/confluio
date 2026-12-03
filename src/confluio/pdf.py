@@ -66,6 +66,8 @@ blockquote { color: #42526e; margin-left: 16px; }
 .meta { color: #6b778c; font-size: 8pt; }
 """
 
+PRINT_SCALE = 3  # drawings are drawn at 3x their size on the page: 288 dpi
+
 ImageFetcher = Callable[[str, "int | None"], "tuple[str, int] | None"]
 
 
@@ -388,6 +390,112 @@ def _meta(client: ConfluenceClient, page: dict) -> str:
     return f'<p class="meta">{escape(" · ".join(parts + [""]))}{link}</p>'
 
 
+SVG = "http://www.w3.org/2000/svg"
+# Where text sits relative to y, in ems below the alphabetic baseline, for the
+# dominant-baseline values Qt ignores
+BASELINES = {
+    "ideographic": -0.2,
+    "text-after-edge": -0.2,
+    "text-bottom": -0.2,
+    "central": 0.35,
+    "middle": 0.35,
+    "hanging": 0.8,
+    "text-before-edge": 0.8,
+    "text-top": 0.8,
+}
+
+
+def _font_size(*elements) -> float:
+    for element in elements:
+        for text in (element.get("font-size", ""), _css(element.get("style", "")).get("font", "")):
+            match = re.search(r"(\d+(?:\.\d+)?)px", text)
+            if match:
+                return float(match[1])
+    return 16.0
+
+
+def svg_for_qt(data: bytes) -> bytes:
+    """An SVG drawing rewritten so Qt draws its text where it belongs.
+
+    Qt implements SVG Tiny, where <tspan> can't be positioned: given
+    <text><tspan x=".." y="..">line</tspan>...</text>, as diagramming tools
+    write each line of a label, Qt draws every line at the <text>'s origin,
+    on top of each other and off to one side. Each such line becomes a
+    <text> of its own, at its place. Anything that isn't plain SVG text
+    like that is left as it is."""
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return data
+    parents = {child: parent for parent in root.iter() for child in parent}
+    changed = False
+    for text in list(root.iter(f"{{{SVG}}}text")):
+        spans = list(text)
+        positioned = [s for s in spans if s.get("x") is not None or s.get("y") is not None]
+        if (
+            not positioned
+            or (text.text or "").strip()
+            or any(s.tag != f"{{{SVG}}}tspan" or len(s) or (s.tail or "").strip() for s in spans)
+            or any(re.search(r"[\s,]", s.get(a, "")) for s in spans for a in ("x", "y"))
+        ):
+            continue
+        parent = parents[text]
+        index = list(parent).index(text)
+        parent.remove(text)
+        x, y = text.get("x", "0"), text.get("y", "0")
+        for n, span in enumerate(spans):
+            x, y = span.get("x", x), span.get("y", y)
+            attrs = {**text.attrib, **span.attrib}
+            for name in ("dx", "dy", "dominant-baseline"):
+                attrs.pop(name, None)
+            shift = BASELINES.get(span.get("dominant-baseline", text.get("dominant-baseline", "")))
+            line = ET.Element(text.tag, attrs)
+            line.set("x", x)
+            try:
+                line.set("y", f"{float(y) + (shift or 0) * _font_size(span, text):g}")
+            except ValueError:
+                line.set("y", y)
+            line.text = span.text
+            parent.insert(index + n, line)
+        line.tail = text.tail
+        changed = True
+    if not changed:
+        return data
+    ET.register_namespace("", SVG)
+    ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+    return ET.tostring(root)
+
+
+def _decode(data: bytes, width: int | None, widest: int):
+    """An image's picture, and the width to show it at: as the page says,
+    else its own, but no wider than the page. A drawing (SVG) is drawn at
+    print resolution, not its nominal size in pixels, so it stays sharp."""
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize
+    from PySide6.QtGui import QImageReader
+
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+    reader = QImageReader(buffer)
+    drawing = bytes(reader.format().data()).startswith(b"svg")  # empty after size()
+    if drawing:
+        buffer.close()
+        buffer.setData(QByteArray(svg_for_qt(data)))
+        buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+        reader = QImageReader(buffer, b"svg")
+    natural = reader.size()  # invalid if the format doesn't say up front
+    if drawing and natural.width() > 0:
+        shown = min(width or natural.width(), widest)
+        scale = shown * PRINT_SCALE / natural.width()
+        reader.setScaledSize(QSize(round(natural.width() * scale), round(natural.height() * scale)))
+        return reader.read(), shown
+    picture = reader.read()
+    own = round(picture.deviceIndependentSize().width())
+    return picture, min(width or own or widest, widest)
+
+
 @dataclass
 class PagePdf:
     page: dict
@@ -413,14 +521,13 @@ def page_pdf(client: ConfluenceClient, page: dict, page_size=None) -> PagePdf:
         except (ConfluenceError, OSError) as e:
             warnings.append(f"Couldn't fetch image {name} ({e}); its description is shown")
             return None
-        picture = QImage.fromData(data)
+        picture, shown = _decode(data, width, widest)
         if picture.isNull():
             warnings.append(f"Image {name} isn't in a format that can be shown")
             return None
         key = f"confluio-image-{len(images) + 1}"
         images[key] = picture
-        natural = round(picture.deviceIndependentSize().width())
-        return key, min(width or natural, widest)
+        return key, shown
 
     rendered = ((page.get("body") or {}).get("export_view") or {}).get("value")
     if rendered is None:
