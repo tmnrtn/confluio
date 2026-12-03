@@ -109,6 +109,17 @@ def test_exported_files_are_ready_to_update(qapp, tmp_path):
         window._show_export_results([ExportResult("42", "Plan", plan)])
         assert window.files == [new, plan]
         assert window._pending() == [(new, "New"), (plan, "Plan")]
+
+        # a PDF is only logged: there's nothing to send back
+        window.export_format.setCurrentIndex(window.export_format.findData("pdf"))
+        assert window._export_pdf()
+        assert not window.export_to_import.isEnabled()
+        pdf = tmp_path / "Plan.pdf"
+        window._show_export_results([ExportResult("42", "Plan", pdf, images=1)])
+        assert "Exported 'Plan' (1 images)" in window.log.toPlainText()
+        assert window.files == [new, plan]
+        window._save_settings()
+        assert window.settings.value("export_format") == "pdf"
     finally:
         window.close()
         window.deleteLater()

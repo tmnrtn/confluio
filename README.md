@@ -13,6 +13,8 @@ for Jira; the same token works for both.
 - **Export pages** as Markdown, edit them (by hand, or with an AI assistant),
   and send them back: each exported file **updates the page it came from**,
   as a new version. Any Markdown file can also replace an existing page.
+- **Save pages as PDF**, to read, print or share, with their images, panels,
+  tables and code blocks.
 
 The token is stored only if you tick *Remember token*, and then in the OS
 credential store (Windows Credential Manager, macOS Keychain, Secret Service
@@ -92,8 +94,8 @@ changed one becomes a new version of that attachment.
 
 ## Exporting and updating pages
 
-On **Export pages**, paste one or more page URLs, choose a folder and press
-**Export**. Each page becomes `<title>.md`, with the images it shows saved in
+On **Export pages**, paste one or more page URLs, choose a folder, leave
+*Save as* on **Markdown** and press **Export**. Each page becomes `<title>.md`, with the images it shows saved in
 `<title>.assets/`. With *Add the files to Import Markdown* ticked they're put
 straight on the import list, each set to update its page.
 
@@ -159,6 +161,33 @@ Limits: one page per file (child pages aren't exported with their parent);
 images kept as Confluence markup, such as those inside a merged-cell table,
 aren't downloaded, so they only work when updating the page they're on.
 
+## Saving pages as PDF
+
+On **Export pages**, set *Save as* to **PDF**. Each page becomes
+`<title>.pdf`: the title, the version and its date, a link to the page, then
+the content, with page numbers at the foot. Pages are A4, or Letter in the US
+and Canada (from your system's region).
+
+The content is what Confluence shows, as it renders the page for export, so
+macros come out filled in: mentions show names, page links titles, and tables
+of contents, Jira issues and the like whatever Confluence renders for them.
+confluio then lays it out itself (no browser needed), and simplifies a little
+on the way:
+
+- Info, note, tip and warning panels, custom panels and code blocks are
+  coloured boxes; status lozenges are coloured labels; task lists have ☐ / ☑.
+- Layout columns sit side by side; tables span the page width (column widths
+  set in Confluence aren't kept) and keep highlighted cells.
+- Expand sections are shown open.
+- Images are shrunk to fit the page if they're wider. Images from other sites
+  are fetched too, without your credentials, which only go to your Confluence
+  site. One that can't be fetched shows its description instead, and the log
+  says which.
+- Emoji are shown as text, so how they look depends on your fonts.
+
+As with Markdown, an existing PDF of the same name is only replaced if you tick
+*Replace files already in the folder*.
+
 ## Development
 
 ```bash
@@ -172,5 +201,5 @@ publishes them as a release:
 
 ```bash
 # bump __version__ in src/confluio/__init__.py and version in pyproject.toml
-git tag v0.3.0 && git push origin v0.3.0
+git tag v0.4.0 && git push origin v0.4.0
 ```

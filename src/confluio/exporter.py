@@ -1,9 +1,11 @@
-"""Export Confluence pages as Markdown files, ready to edit and send back.
+"""Export Confluence pages as Markdown files, ready to edit and send back, or
+as PDFs, to read or share.
 
 Each page becomes "<title>.md" with front matter naming the page and the
 version exported, which is what lets the importer update that page later and
 notice if someone changed it in Confluence meanwhile. Images attached to the
-page are saved beside it in "<title>.assets/".
+page are saved beside it in "<title>.assets/". As a PDF it's "<title>.pdf",
+images included (see pdf.py).
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from pathlib import Path
 
 from .client import ConfluenceClient, ConfluenceError, parse_page_id
 from .convert import PAGE_ID, URL, VERSION, to_storage, yaml_quote
+from .pdf import page_pdf
 from .storage import plain_text
 from .to_markdown import to_markdown
 
@@ -50,17 +53,19 @@ def export_pages(
     folder: Path,
     replace: bool = False,
     progress: Callable[[int, int], None] = lambda done, total: None,
+    pdf: bool = False,
 ) -> list[ExportResult]:
-    """Export each page (a URL or id) into folder. A page that fails is
-    recorded in its result and the rest carry on. Existing files are only
-    overwritten with replace, since they may hold edits not yet sent back."""
+    """Export each page (a URL or id) into folder, as Markdown or with pdf as
+    PDF. A page that fails is recorded in its result and the rest carry on.
+    Existing files are only overwritten with replace, since a Markdown file
+    may hold edits not yet sent back."""
     results, used = [], set()
     progress(0, len(pages))
     for done, page in enumerate(pages, start=1):
         result = ExportResult(page.strip())
         results.append(result)
         try:
-            _export(client, result, folder, replace, used)
+            (_export_pdf if pdf else _export)(client, result, folder, replace, used)
         except (ConfluenceError, ValueError, OSError) as e:
             result.error = str(e)
         progress(done, len(pages))
@@ -78,14 +83,8 @@ def _export(
     storage = page["body"]["storage"]["value"]
     version = page["version"]["number"]
 
-    stem = safe_filename(result.title) or page_id
-    n = 2
-    while stem.lower() in used:  # two pages with one title, from different spaces
-        stem, n = f"{safe_filename(result.title) or page_id} ({n})", n + 1
-    used.add(stem.lower())
-    path = folder / f"{stem}.md"
-    if path.exists() and not replace:
-        raise ValueError(f"{path.name} is already in the folder (tick Replace to overwrite it)")
+    path = _target(result.title, page_id, folder, ".md", replace, used)
+    stem = path.stem
 
     images = _save_images(client, page_id, storage, folder / f"{stem}.assets", result)
     converted = to_markdown(storage, images)
@@ -109,6 +108,35 @@ def _export(
             "The Markdown doesn't convert back to exactly the page's text; "
             "compare before sending it back"
         )
+
+
+def _target(title: str, page_id: str, folder: Path, suffix: str, replace: bool, used: set) -> Path:
+    """Where a page's file goes: named after its title, and not over a file
+    already there unless replace."""
+    stem = base = safe_filename(title) or page_id
+    n = 2
+    while stem.lower() in used:  # two pages with one title, from different spaces
+        stem, n = f"{base} ({n})", n + 1
+    used.add(stem.lower())
+    path = folder / f"{stem}{suffix}"
+    if path.exists() and not replace:
+        raise ValueError(f"{path.name} is already in the folder (tick Replace to overwrite it)")
+    return path
+
+
+def _export_pdf(
+    client: ConfluenceClient, result: ExportResult, folder: Path, replace: bool, used: set
+) -> None:
+    page_id = parse_page_id(result.page)
+    if not page_id:
+        raise ValueError("No page given")
+    page = client.page_html(page_id)
+    result.title = page.get("title", "")
+    path = _target(result.title, page_id, folder, ".pdf", replace, used)
+    made = page_pdf(client, page)
+    folder.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(made.pdf)
+    result.path, result.images, result.warnings = path, made.images, made.warnings
 
 
 def _save_images(

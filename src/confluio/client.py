@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
@@ -126,6 +127,39 @@ class ConfluenceClient:
         """A page; with body, its content too, in page["body"]["storage"]["value"]."""
         params = {"body-format": "storage"} if body else None
         return self._request("GET", f"api/v2/pages/{page_id}", params=params)
+
+    def page_html(self, page_id: str) -> dict:
+        """A page with its content as Confluence renders it for export (macros,
+        mentions and links filled in), in page["body"]["export_view"]["value"]."""
+        try:
+            return self._request(
+                "GET", f"api/v2/pages/{page_id}", params={"body-format": "export_view"}
+            )
+        except ConfluenceError as e:
+            if e.status != 400:
+                raise
+        # a site whose v2 API doesn't offer the format: v1 does, in the same shape
+        page = self._request(
+            "GET", f"rest/api/content/{page_id}", params={"expand": "body.export_view,version"}
+        )
+        page["version"] = {
+            "number": page.get("version", {}).get("number"),
+            "createdAt": page.get("version", {}).get("when", ""),
+        }
+        return page
+
+    def fetch(self, url: str) -> bytes:
+        """A file the page shows, from a URL. Signed in on this site; any other
+        site is asked without the credentials, which are only for this one."""
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https"):
+            raise ConfluenceError(f"Can't fetch {url}")
+        if f"{parts.scheme}://{parts.netloc}" == self.base:
+            resp = self.session.get(url, timeout=60)
+        else:
+            resp = requests.get(url, timeout=60)
+        _raise_for(resp)
+        return resp.content
 
     def create_page(self, space_id: str, title: str, storage: str, parent_id: str = "") -> dict:
         body: dict[str, Any] = {

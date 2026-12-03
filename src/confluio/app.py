@@ -140,6 +140,8 @@ class MainWindow(QMainWindow):
         self.space.setEditText(self.settings.value("space", ""))
         self.parent_page.setText(self.settings.value("parent", ""))
         self.export_folder.setText(self.settings.value("export_folder", ""))
+        index = self.export_format.findData(self.settings.value("export_format", "markdown"))
+        self.export_format.setCurrentIndex(max(index, 0))
         remember = self.settings.value("remember", False, type=bool)
         self.remember.setChecked(remember)
         if remember and self.site.text() and self.email.text():
@@ -151,6 +153,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("space", self._space_key())
         self.settings.setValue("parent", self.parent_page.text().strip())
         self.settings.setValue("export_folder", self.export_folder.text().strip())
+        self.settings.setValue("export_format", self.export_format.currentData())
         self.settings.setValue("remember", self.remember.isChecked())
         site, email = self._site(), self.email.text().strip()
         if site and email:
@@ -494,10 +497,10 @@ class MainWindow(QMainWindow):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         intro = QLabel(
-            "Save pages as Markdown, to edit them (by hand or with an AI assistant) and "
+            "Save pages as <b>Markdown</b>, to edit them (by hand or with an AI assistant) and "
             "send them back from <b>Import Markdown</b>, where each file updates the page it "
             "came from. What Markdown can't express is kept as <code>{=confluence}</code> "
-            "markup; leave it as it is."
+            "markup; leave it as it is. Or as <b>PDF</b>, to read, print or share."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -506,13 +509,18 @@ class MainWindow(QMainWindow):
         self.export_pages.setPlaceholderText("Page URLs or ids, one per line")
         self.export_pages.setMaximumHeight(120)
         form.addRow("Pages", self.export_pages)
-        self.export_folder = QLineEdit(placeholderText="Folder to save the Markdown files in")
+        self.export_folder = QLineEdit(placeholderText="Folder to save the files in")
         browse = QPushButton("Browse…")
         browse.clicked.connect(self.choose_export_folder)
         folder_row = QHBoxLayout()
         folder_row.addWidget(self.export_folder)
         folder_row.addWidget(browse)
         form.addRow("Folder", folder_row)
+        self.export_format = QComboBox()
+        self.export_format.addItem("Markdown, to edit and send back", "markdown")
+        self.export_format.addItem("PDF, to read, print or share", "pdf")
+        self.export_format.currentIndexChanged.connect(self._on_export_format)
+        form.addRow("Save as", self.export_format)
         self.export_replace = QCheckBox("Replace files already in the folder")
         self.export_replace.setToolTip(
             "Off: a page whose file is already there is skipped, so edits you haven't\n"
@@ -528,6 +536,12 @@ class MainWindow(QMainWindow):
         layout.addLayout(form)
         layout.addStretch()
         return tab
+
+    def _export_pdf(self) -> bool:
+        return self.export_format.currentData() == "pdf"
+
+    def _on_export_format(self) -> None:
+        self.export_to_import.setEnabled(not self._export_pdf())
 
     def choose_export_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Export to", self.export_folder.text())
@@ -553,10 +567,10 @@ class MainWindow(QMainWindow):
         client = self._client()
         if not client:
             return
-        replace = self.export_replace.isChecked()
-        self._log(f"Exporting {_pages(len(pages))} to {folder}")
+        replace, pdf = self.export_replace.isChecked(), self._export_pdf()
+        self._log(f"Exporting {_pages(len(pages))} as {'PDF' if pdf else 'Markdown'} to {folder}")
         self._run(
-            lambda progress: export_pages(client, pages, Path(folder), replace, progress),
+            lambda progress: export_pages(client, pages, Path(folder), replace, progress, pdf),
             self._show_export_results,
         )
 
@@ -579,14 +593,15 @@ class MainWindow(QMainWindow):
             saved.append(result.path)
         if len(results) > 1:
             self._log(f"Exported {len(saved)} of {len(results)} pages")
-        if saved and self.export_to_import.isChecked():
-            for path in saved:  # a fresh export replaces the file's old row
+        markdown = [p for p in saved if p.suffix == ".md"]
+        if markdown and self.export_to_import.isChecked():
+            for path in markdown:  # a fresh export replaces the file's old row
                 if path in self.files:
                     row = self.files.index(path)
                     self.files.pop(row)
                     self.created.pop(path, None)
                     self.table.removeRow(row)
-            self.add_markdown(saved)
+            self.add_markdown(markdown)
 
     # --- plumbing ---------------------------------------------------------
 

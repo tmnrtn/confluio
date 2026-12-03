@@ -1,3 +1,3 @@
-"""confluio: import Markdown into Confluence Cloud."""
+"""confluio: move pages between Markdown files and Confluence Cloud, or save them as PDF."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

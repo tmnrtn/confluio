@@ -180,3 +180,36 @@ def test_replacing_an_attachment_uses_put(tmp_path):
     client().upload_attachment("42", image, "a.png", replace=True)
 
     assert responses.calls[0].request.method == "PUT"
+
+
+@responses.activate
+def test_page_html_falls_back_to_v1():
+    responses.get(f"{BASE}/api/v2/pages/42", status=400, json={"errors": [{"title": "bad"}]})
+    responses.get(
+        f"{BASE}/rest/api/content/42",
+        json={
+            "id": "42",
+            "title": "T",
+            "version": {"number": 3, "when": "2026-12-01T10:00:00.000Z"},
+            "body": {"export_view": {"value": "<p>x</p>"}},
+        },
+    )
+
+    page = client().page_html("42")
+
+    assert page["version"] == {"number": 3, "createdAt": "2026-12-01T10:00:00.000Z"}
+    assert page["body"]["export_view"]["value"] == "<p>x</p>"
+    assert "expand=body.export_view" in responses.calls[1].request.url
+
+
+@responses.activate
+def test_fetch_sends_the_token_to_this_site_only():
+    responses.get(f"{BASE}/download/a.png", body=b"A")
+    responses.get("https://cdn.example/b.png", body=b"B")
+
+    assert client().fetch(f"{BASE}/download/a.png") == b"A"
+    assert client().fetch("https://cdn.example/b.png") == b"B"
+    assert "Authorization" in responses.calls[0].request.headers
+    assert "Authorization" not in responses.calls[1].request.headers
+    with pytest.raises(ConfluenceError):
+        client().fetch("file:///etc/passwd")
