@@ -26,7 +26,8 @@ def test_title_from_front_matter_then_heading_then_fallback():
 
 def test_front_matter_is_stripped():
     title, body = split_front_matter("---\ntags: [a]\n---\nbody\n")
-    assert title is None and body == "body\n"
+    assert title is None
+    assert body == "body\n"
     assert split_front_matter("no front matter\n---\n") == (None, "no front matter\n---\n")
 
 

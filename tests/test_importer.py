@@ -66,8 +66,9 @@ def test_parent_in_another_space_is_refused_before_creating(doc):
         f"{BASE}/api/v2/pages/7", json={"id": "7", "spaceId": "999", "title": "Elsewhere"}
     )
 
+    confluence = client()
     with pytest.raises(ConfluenceError, match="isn't in space ENG"):
-        import_files(client(), [(doc, "Notes")], "ENG", "7")
+        import_files(confluence, [(doc, "Notes")], "ENG", "7")
     assert not any(c.request.method == "POST" for c in responses.calls)
 
 
@@ -94,8 +95,9 @@ def test_bad_titles_are_refused_before_any_request(tmp_path, titles, message):
     for name, title in zip(["a.md", "b.md"], titles, strict=True):
         (tmp_path / name).write_text("x")
         files.append((tmp_path / name, title))
+    c = client()
     with pytest.raises(ValueError, match=message):
-        import_files(client(), files, "ENG")  # no responses mocked: any request would fail
+        import_files(c, files, "ENG")  # no responses mocked: any request would fail
 
 
 @responses.activate
@@ -206,9 +208,10 @@ def test_bad_batches_are_refused_before_any_request(tmp_path):
     a, b = tmp_path / "a.md", tmp_path / "b.md"
     a.write_text("x")
     b.write_text("```{=confluence}\n<ac:structured-macro>\n```\n")
+    c = client()
     with pytest.raises(ValueError, match="would update the same page"):
-        import_files(client(), [(a, "A"), (b, "B")], targets={a: "1", b: "1"})
+        import_files(c, [(a, "A"), (b, "B")], targets={a: "1", b: "1"})
     with pytest.raises(ValueError, match="b.md: the markup isn't well-formed"):
-        import_files(client(), [(a, "A"), (b, "B")], targets={a: "1", b: "2"})
+        import_files(c, [(a, "A"), (b, "B")], targets={a: "1", b: "2"})
     with pytest.raises(ValueError, match="Enter the space"):
-        import_files(client(), [(a, "A")])
+        import_files(c, [(a, "A")])

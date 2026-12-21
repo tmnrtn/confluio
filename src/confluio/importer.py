@@ -12,6 +12,7 @@ from .convert import (
     PAGE_ID,
     URL,
     VERSION,
+    Attachment,
     Converted,
     front_matter,
     page_title,
@@ -116,25 +117,13 @@ def import_files(
         to_storage(text, path.parent, title, pages or link_targets(files))
         for (path, title), text in zip(files, texts, strict=True)
     ]
-    for (path, _), page_body in zip(files, converted, strict=True):
-        try:
-            parse(page_body.storage)
-        except ValueError as e:
-            raise ValueError(f"{path.name}: {e}; check its {{=confluence}} parts") from e
+    _check_markup(files, converted)
     total = sum(1 + len(c.attachments) for c in converted)
     progress(0, total)
 
     space, parent_id = None, parse_page_id(parent)
     if len(page_ids) < len(files):  # some pages are new
-        if not space_key.strip():
-            raise ValueError("Enter the space for the new pages")
-        space = client.space_by_key(space_key.strip())
-        if parent_id:
-            parent_page = client.page(parent_id)
-            if str(parent_page.get("spaceId")) != str(space["id"]):
-                raise ConfluenceError(
-                    f"The parent page '{parent_page.get('title')}' isn't in space {space['key']}"
-                )
+        space = _space_for_new_pages(client, space_key, parent_id)
 
     results, done = [], 0
     for (path, title), text, page_body in zip(files, texts, converted, strict=True):
@@ -161,17 +150,51 @@ def import_files(
         if page_id and page_body.attachments:
             existing = _attachment_sizes(client, page_id, result)
         for attachment in page_body.attachments:
-            try:
-                if existing.get(attachment.filename) != attachment.path.stat().st_size:
-                    client.upload_attachment(
-                        page["id"], attachment.path, attachment.filename, replace=bool(page_id)
-                    )
-                    result.attachments += 1
-            except (ConfluenceError, OSError) as e:
-                result.warnings.append(f"Couldn't upload {attachment.filename}: {e}")
+            _upload(client, page["id"], attachment, existing, bool(page_id), result)
             done += 1
             progress(done, total)
     return results
+
+
+def _check_markup(files: list[tuple[Path, str]], converted: list[Converted]) -> None:
+    """Raise if a page's storage format isn't well-formed XML."""
+    for (path, _), page_body in zip(files, converted, strict=True):
+        try:
+            parse(page_body.storage)
+        except ValueError as e:
+            raise ValueError(f"{path.name}: {e}; check its {{=confluence}} parts") from e
+
+
+def _space_for_new_pages(client: ConfluenceClient, space_key: str, parent_id: str) -> dict:
+    """The space new pages go in. Raises if there's none, or if the parent
+    page isn't in it."""
+    if not space_key.strip():
+        raise ValueError("Enter the space for the new pages")
+    space = client.space_by_key(space_key.strip())
+    if parent_id:
+        parent_page = client.page(parent_id)
+        if str(parent_page.get("spaceId")) != str(space["id"]):
+            raise ConfluenceError(
+                f"The parent page '{parent_page.get('title')}' isn't in space {space['key']}"
+            )
+    return space
+
+
+def _upload(
+    client: ConfluenceClient,
+    page_id: str,
+    attachment: Attachment,
+    existing: dict,
+    replace: bool,
+    result: ImportResult,
+) -> None:
+    """Upload an image unless the page has it already; a failure is a warning."""
+    try:
+        if existing.get(attachment.filename) != attachment.path.stat().st_size:
+            client.upload_attachment(page_id, attachment.path, attachment.filename, replace=replace)
+            result.attachments += 1
+    except (ConfluenceError, OSError) as e:
+        result.warnings.append(f"Couldn't upload {attachment.filename}: {e}")
 
 
 def _update(

@@ -68,8 +68,9 @@ def test_spaces_follow_next_links():
 @responses.activate
 def test_space_by_key_missing():
     responses.get(f"{BASE}/api/v2/spaces", json={"results": []})
+    c = client()
     with pytest.raises(ConfluenceError, match="No space with key NOPE"):
-        client().space_by_key("NOPE")
+        c.space_by_key("NOPE")
 
 
 @responses.activate
@@ -108,8 +109,9 @@ def test_v2_error_message_is_surfaced():
             ]
         },
     )
+    c = client()
     with pytest.raises(ConfluenceError, match="400 A page with this title already exists"):
-        client().create_page("1", "T", "")
+        c.create_page("1", "T", "")
 
 
 @responses.activate
@@ -132,8 +134,9 @@ def test_upload_retries_after_429_with_the_same_bytes(tmp_path):
 @responses.activate
 def test_auth_failure():
     responses.get(f"{BASE}/rest/api/user/current", status=401)
+    c = client()
     with pytest.raises(ConfluenceError, match="Authentication failed"):
-        client().myself()
+        c.myself()
 
 
 @responses.activate
@@ -211,8 +214,9 @@ def test_fetch_sends_the_token_to_this_site_only():
     assert client().fetch("https://cdn.example/b.png") == b"B"
     assert "Authorization" in responses.calls[0].request.headers
     assert "Authorization" not in responses.calls[1].request.headers
+    c = client()
     with pytest.raises(ConfluenceError):
-        client().fetch("file:///etc/passwd")
+        c.fetch("file:///etc/passwd")
 
 
 @responses.activate

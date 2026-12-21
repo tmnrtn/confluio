@@ -54,14 +54,14 @@ LANGUAGE_ALIASES = {
 MARKDOWN_SUFFIXES = (".md", ".markdown", ".mdown", ".mkd")
 
 FRONT_MATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
-FRONT_MATTER_LINE = re.compile(r"^([A-Za-z_][\w-]*):[ \t]*(.*?)[ \t\r]*$", re.MULTILINE)
+FRONT_MATTER_LINE = re.compile(r"^([A-Za-z_][\w-]*):(.*)$", re.MULTILINE)  # front_matter() strips
 
 # Front matter an exported file carries (see exporter.py)
 PAGE_ID, VERSION, URL = "confluence_page_id", "confluence_version", "confluence_url"
 
 RAW = "{=confluence}"  # marks a fence or code span as storage format to pass through
 PAGE_LINK = "confluence-page:"
-IMAGE_ATTRS = re.compile(r'\{((?:\s*[A-Za-z][\w-]*=(?:"[^"]*"|[^\s"}]+))*)\s*\}')
+IMAGE_ATTRS = re.compile(r'\{((?:\s*[A-Za-z][\w-]*=(?:"[^"]*"|[^\s"}]+(?=[\s}])))*)\s*\}')
 IMAGE_ATTR = re.compile(r'([A-Za-z][\w-]*)=(?:"([^"]*)"|([^\s"}]+))')
 TASK = re.compile(r"\[([ xX])\](?: +|$)")
 
@@ -84,7 +84,10 @@ def front_matter(text: str) -> dict[str, str]:
     match = FRONT_MATTER.match(text)
     if not match:
         return {}
-    return {k: _yaml_scalar(v) for k, v in FRONT_MATTER_LINE.findall(match.group(1))}
+    return {
+        k: _yaml_scalar(v.lstrip(" \t").rstrip(" \t\r"))
+        for k, v in FRONT_MATTER_LINE.findall(match.group(1))
+    }
 
 
 def split_front_matter(text: str) -> tuple[str | None, str]:
@@ -183,20 +186,25 @@ def _confluence_syntax(tokens) -> None:
     text."""
     for token in tokens:
         if token.type == "inline" and token.children:
-            children = token.children
-            for child, after in zip(children, children[1:], strict=False):
-                if after.type != "text":
-                    continue
-                if child.type == "code_inline" and after.content.startswith(RAW):
-                    child.type = "confluence_raw"
-                    after.content = after.content[len(RAW) :]
-                elif child.type == "image" and (match := IMAGE_ATTRS.match(after.content)):
-                    child.meta["attrs"] = {
-                        m.group(1): m.group(2) if m.group(2) is not None else m.group(3)
-                        for m in IMAGE_ATTR.finditer(match.group(1))
-                    }
-                    after.content = after.content[match.end() :]
+            _inline_syntax(token.children)
     _task_lists(tokens)
+
+
+def _inline_syntax(children) -> None:
+    """Raw code spans and image attributes, which are marked by the text
+    right after the code span or image."""
+    for child, after in zip(children, children[1:], strict=False):
+        if after.type != "text":
+            continue
+        if child.type == "code_inline" and after.content.startswith(RAW):
+            child.type = "confluence_raw"
+            after.content = after.content[len(RAW) :]
+        elif child.type == "image" and (match := IMAGE_ATTRS.match(after.content)):
+            child.meta["attrs"] = {
+                m.group(1): m.group(2) if m.group(2) is not None else m.group(3)
+                for m in IMAGE_ATTR.finditer(match.group(1))
+            }
+            after.content = after.content[match.end() :]
 
 
 def _task_lists(tokens) -> None:
@@ -204,35 +212,47 @@ def _task_lists(tokens) -> None:
     for i, token in enumerate(tokens):
         if token.type != "bullet_list_open":
             continue
-        level, items, close = token.level, [], None
-        for j in range(i + 1, len(tokens)):
-            t = tokens[j]
-            if t.level == level and t.type == "bullet_list_close":
-                close = j
-                break
-            if t.level == level + 1 and t.type == "list_item_open":
-                items.append([j, None, None])
-            elif t.level == level + 1 and t.type == "list_item_close":
-                items[-1][1] = j
-        tasks = []
-        for start, end, _ in items:
-            para, inline = tokens[start + 1], tokens[start + 2]
-            first = inline.children[0] if inline.type == "inline" and inline.children else None
-            if para.type != "paragraph_open" or first is None or first.type != "text":
-                break
-            match = TASK.match(first.content)
-            if not match:
-                break
-            tasks.append((start, end, first, match))
-        else:
-            if not tasks or close is None:
-                continue
-            token.meta["tasks"] = tokens[close].meta["tasks"] = True
-            for start, end, first, match in tasks:
-                done = match.group(1) != " "
-                tokens[start].meta["task"] = "complete" if done else "incomplete"
-                tokens[end].meta["task"] = True
-                first.content = first.content[match.end() :]
+        items, close = _list_items(tokens, i)
+        tasks = _task_items(tokens, items)
+        if not tasks or close is None:
+            continue
+        token.meta["tasks"] = tokens[close].meta["tasks"] = True
+        for start, end, first, match in tasks:
+            done = match.group(1) != " "
+            tokens[start].meta["task"] = "complete" if done else "incomplete"
+            tokens[end].meta["task"] = True
+            first.content = first.content[match.end() :]
+
+
+def _list_items(tokens, i: int) -> tuple[list[list], int | None]:
+    """The [open, close] indexes of the items of the list that opens at i,
+    and the index of its closing token (None if it isn't found)."""
+    level, items = tokens[i].level, []
+    for j in range(i + 1, len(tokens)):
+        t = tokens[j]
+        if t.level == level and t.type == "bullet_list_close":
+            return items, j
+        if t.level == level + 1 and t.type == "list_item_open":
+            items.append([j, None])
+        elif t.level == level + 1 and t.type == "list_item_close":
+            items[-1][1] = j
+    return items, None
+
+
+def _task_items(tokens, items: list[list]) -> list[tuple]:
+    """(open, close, first text token, [ ] match) for each item, if every
+    item starts [ ] or [x]; else an empty list."""
+    tasks = []
+    for start, end in items:
+        para, inline = tokens[start + 1], tokens[start + 2]
+        first = inline.children[0] if inline.type == "inline" and inline.children else None
+        if para.type != "paragraph_open" or first is None or first.type != "text":
+            return []
+        match = TASK.match(first.content)
+        if not match:
+            return []
+        tasks.append((start, end, first, match))
+    return tasks
 
 
 def _render_list(self, tokens, idx, options, env) -> str:

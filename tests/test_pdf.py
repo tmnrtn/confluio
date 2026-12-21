@@ -112,7 +112,8 @@ def test_tables_fit_the_page_and_keep_highlights():
     )
     out = convert(html)
     assert out.startswith('<table width="100%" cellspacing="0" cellpadding="4" border="1"')
-    assert "<colgroup" not in out and "900px" not in out
+    assert "<colgroup" not in out
+    assert "900px" not in out
     assert '<td colspan="2" bgcolor="#deebff">a</td>' in out
 
 

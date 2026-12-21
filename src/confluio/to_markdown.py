@@ -45,6 +45,7 @@ RICH = {"ac:rich-text-body", "ac:layout-cell"}
 # Attributes it's safe to drop (Confluence makes new ones)
 IGNORED = {"local-id", "ac:local-id", "ac:macro-id", "ac:schema-version"}
 HEADINGS = {f"h{n}": n for n in range(1, 7)}
+AC_NAME = "ac:name"  # a macro's name, or a macro parameter's
 
 
 @dataclass
@@ -139,7 +140,7 @@ class _Converter:
             table = self.table(el)
             if table:
                 return [Chunk("md", table)]
-        if name == "ac:structured-macro" and attr(el, "ac:name") == "code":
+        if name == "ac:structured-macro" and attr(el, AC_NAME) == "code":
             code = self.code(el)
             if code:
                 return [Chunk("md", code)]
@@ -183,23 +184,9 @@ class _Converter:
         start = extra.pop("start", "1") if name == "ol" else "1"
         if extra or not start.isdigit():
             return self.generic(el)
-        entries: list[list[Chunk]] = []
-        for item in items(el):
-            if isinstance(item, str):
-                if item.strip():
-                    return self.generic(el)
-                continue
-            child = qname(item.tag)
-            if child == "li" and not _attrs(item):
-                entries.append(self.blocks(item))
-            elif child in ("ul", "ol"):  # a list directly in a list: the old editor's nesting
-                if not entries:
-                    entries.append([])
-                last = entries[-1][-1] if entries[-1] else None
-                nested_alt = last is not None and last.kind == child and not last.alt
-                entries[-1].extend(self.list_block(item, nested_alt))
-            else:
-                return self.generic(el)
+        entries = self.list_entries(el)
+        if entries is None:
+            return self.generic(el)
         if not entries:
             return []
         tight = all(_tight(chunks) for chunks in entries)
@@ -212,6 +199,27 @@ class _Converter:
             lines.append(_list_item(marker, _render(chunks, tight)))
         return [Chunk(name, ("\n" if tight else "\n\n").join(lines), alt)]
 
+    def list_entries(self, el: ET.Element) -> list[list[Chunk]] | None:
+        """The blocks of each item of a list; None if it holds anything else."""
+        entries: list[list[Chunk]] = []
+        for item in items(el):
+            if isinstance(item, str):
+                if item.strip():
+                    return None
+                continue
+            child = qname(item.tag)
+            if child == "li" and not _attrs(item):
+                entries.append(self.blocks(item))
+            elif child in ("ul", "ol"):  # a list directly in a list: the old editor's nesting
+                if not entries:
+                    entries.append([])
+                last = entries[-1][-1] if entries[-1] else None
+                nested_alt = last is not None and last.kind == child and not last.alt
+                entries[-1].extend(self.list_block(item, nested_alt))
+            else:
+                return None
+        return entries
+
     def tasks(self, el: ET.Element, alt: bool) -> str | None:
         lines = []
         for item in items(el):
@@ -221,29 +229,36 @@ class _Converter:
                 continue
             if qname(item.tag) != "ac:task":
                 return None  # nested task lists and the like stay raw
-            status, body = "", None
-            for part in item:
-                part_name = qname(part.tag)
-                if part_name == "ac:task-status":
-                    status = (part.text or "").strip()
-                elif part_name == "ac:task-body":
-                    body = part
-                elif part_name not in ("ac:task-id", "ac:task-uuid"):
-                    return None
-            text = self.single_paragraph(body) if body is not None else ""
-            if text is None or "\n" in text:
+            line = self.task(item, alt)
+            if line is None:
                 return None
-            mark = "x" if status == "complete" else " "
-            lines.append(f"{'*' if alt else '-'} [{mark}] {text}".rstrip())
+            lines.append(line)
         return "\n".join(lines) or None
 
+    def task(self, item: ET.Element, alt: bool) -> str | None:
+        """One task as a "- [ ] text" line, if its body is a single line."""
+        status, body = "", None
+        for part in item:
+            part_name = qname(part.tag)
+            if part_name == "ac:task-status":
+                status = (part.text or "").strip()
+            elif part_name == "ac:task-body":
+                body = part
+            elif part_name not in ("ac:task-id", "ac:task-uuid"):
+                return None
+        text = self.single_paragraph(body) if body is not None else ""
+        if text is None or "\n" in text:
+            return None
+        mark = "x" if status == "complete" else " "
+        return f"{'*' if alt else '-'} [{mark}] {text}".rstrip()
+
     def code(self, el: ET.Element) -> str | None:
-        if set(_attrs(el)) - {"ac:name"}:
+        if set(_attrs(el)) - {AC_NAME}:
             return None
         language, body = "", ""
         for child in el:
             name = qname(child.tag)
-            if name == "ac:parameter" and attr(child, "ac:name") == "language":
+            if name == "ac:parameter" and attr(child, AC_NAME) == "language":
                 language = (child.text or "").strip()
             elif name == "ac:plain-text-body":
                 body = child.text or ""
@@ -259,15 +274,9 @@ class _Converter:
         """A GitHub table, if the table fits one: a header row then plain
         rows, no merged or coloured cells, and only text in each cell.
         Column widths aren't kept."""
-        rows = []
-        for part in el:
-            name = qname(part.tag)
-            if name in ("thead", "tbody", "tfoot"):
-                rows.extend(part)
-            elif name == "tr":
-                rows.append(part)
-            elif name != "colgroup":
-                return None
+        rows = _table_rows(el)
+        if rows is None:
+            return None
         cells: list[list[tuple[str, str, str]]] = []
         self.in_table = True
         try:
@@ -276,44 +285,33 @@ class _Converter:
                     return None
                 row = []
                 for cell in tr:
-                    name = qname(cell.tag)
-                    extra = _attrs(cell)
-                    for span in ("rowspan", "colspan"):
-                        if extra.get(span) == "1":
-                            del extra[span]
-                    align = ""
-                    style = extra.pop("style", "")
-                    if style:
-                        match = re.fullmatch(r"\s*text-align:\s*(left|center|right);?\s*", style)
-                        if not match:
-                            return None
-                        align = match.group(1)
-                    text = self.single_paragraph(cell)
-                    if name not in ("th", "td") or extra or text is None or "\n" in text:
+                    found = self.table_cell(cell)
+                    if found is None:
                         return None
-                    row.append((name, text, align))
+                    row.append(found)
                 cells.append(row)
         finally:
             self.in_table = False
-        if not cells or not cells[0]:
-            return None
-        width = len(cells[0])
-        if any(len(row) != width for row in cells):
-            return None
-        if any(name != "th" for name, _, _ in cells[0]):
-            return None
-        if any(name != "td" for row in cells[1:] for name, _, _ in row):
-            return None
-        aligns = []
-        for column in range(width):
-            found = {row[column][2] for row in cells}
-            if len(found) > 1:
+        return _table_markdown(cells)
+
+    def table_cell(self, cell: ET.Element) -> tuple[str, str, str] | None:
+        """A cell's tag, its text and its alignment, if it fits a GitHub table."""
+        name = qname(cell.tag)
+        extra = _attrs(cell)
+        for span in ("rowspan", "colspan"):
+            if extra.get(span) == "1":
+                del extra[span]
+        align = ""
+        style = extra.pop("style", "")
+        if style:
+            match = re.fullmatch(r"\s*text-align:\s*(left|center|right);?\s*", style)
+            if not match:
                 return None
-            aligns.append(found.pop())
-        rule = {"": "---", "left": ":---", "center": ":---:", "right": "---:"}
-        lines = [[text for _, text, _ in row] for row in cells]
-        lines.insert(1, [rule[a] for a in aligns])
-        return "\n".join("| " + " | ".join(line) + " |" for line in lines)
+            align = match.group(1)
+        text = self.single_paragraph(cell)
+        if name not in ("th", "td") or extra or text is None or "\n" in text:
+            return None
+        return name, text, align
 
     def single_paragraph(self, el: ET.Element) -> str | None:
         """An element's content as one paragraph, if it is only text and
@@ -453,31 +451,37 @@ class _Converter:
         children = list(el)
         if len(children) != 1 or (el.text or "").strip():
             return None
-        source = _attrs(children[0])
-        kind = qname(children[0].tag)
+        destination = self.image_destination(children[0])
+        if destination is None:
+            return None
+        attributes = "{" + " ".join(options) + "}" if options else ""
+        return f"![{_escape_text(alt)}]({destination}){attributes}"
+
+    def image_destination(self, resource: ET.Element) -> str | None:
+        """Where an image's ri:url or ri:attachment points, as a Markdown
+        link destination; None if Markdown can't point there."""
+        source = _attrs(resource)
+        kind = qname(resource.tag)
         if kind == "ri:url":
             src = source.pop("ri:value", "")
             if source or not src:
                 return None
-            destination = _destination(src)
-        elif kind == "ri:attachment":
-            filename = source.pop("ri:filename", "")
-            source.pop("ri:version-at-save", None)
-            if source or not filename:
-                return None
-            if self.local_images is None:
-                local = filename
-            elif filename in self.local_images:
-                local = self.local_images[filename]
-            else:
-                return None
-            if filename not in self.images:
-                self.images.append(filename)
-            destination = quote(local, safe="/")
+            return _destination(src)
+        if kind != "ri:attachment":
+            return None
+        filename = source.pop("ri:filename", "")
+        source.pop("ri:version-at-save", None)
+        if source or not filename:
+            return None
+        if self.local_images is None:
+            local = filename
+        elif filename in self.local_images:
+            local = self.local_images[filename]
         else:
             return None
-        attributes = "{" + " ".join(options) + "}" if options else ""
-        return f"![{_escape_text(alt)}]({destination}){attributes}"
+        if filename not in self.images:
+            self.images.append(filename)
+        return quote(local, safe="/")
 
     def code_span(self, text: str) -> str:
         text = re.sub(r"[ \t\r\n]+", " ", text)
@@ -528,6 +532,44 @@ def _join(pieces: list[str | _Emphasis]) -> str:
     return out
 
 
+def _table_rows(el: ET.Element) -> list[ET.Element] | None:
+    """A table's rows, wherever they are; None if it has more than rows."""
+    rows = []
+    for part in el:
+        name = qname(part.tag)
+        if name in ("thead", "tbody", "tfoot"):
+            rows.extend(part)
+        elif name == "tr":
+            rows.append(part)
+        elif name != "colgroup":
+            return None
+    return rows
+
+
+def _table_markdown(cells: list[list[tuple[str, str, str]]]) -> str | None:
+    """The GitHub table for rows of (tag, text, alignment) cells, if they're
+    a header row then plain rows, each column aligned one way."""
+    if not cells or not cells[0]:
+        return None
+    width = len(cells[0])
+    if any(len(row) != width for row in cells):
+        return None
+    if any(name != "th" for name, _, _ in cells[0]):
+        return None
+    if any(name != "td" for row in cells[1:] for name, _, _ in row):
+        return None
+    aligns = []
+    for column in range(width):
+        found = {row[column][2] for row in cells}
+        if len(found) > 1:
+            return None
+        aligns.append(found.pop())
+    rule = {"": "---", "left": ":---", "center": ":---:", "right": "---:"}
+    lines = [[text for _, text, _ in row] for row in cells]
+    lines.insert(1, [rule[a] for a in aligns])
+    return "\n".join("| " + " | ".join(line) + " |" for line in lines)
+
+
 def _is_punct(char: str) -> bool:
     return unicodedata.category(char)[0] in "PS"
 
@@ -563,7 +605,7 @@ def _escape_text(text: str) -> str:
 def _finish(text: str) -> str:
     """Tidy a paragraph: no hard breaks or spaces at its ends, and nothing at
     the start of a line that would read as a heading, list, quote, ..."""
-    text = re.sub(r"^(?:\s|\\\n)+|(?:\s|\\\n)+$", "", text)
+    text = _trim_breaks(text)
     lines = []
     for line in text.split("\n"):
         line = line.lstrip(" ")
@@ -575,6 +617,26 @@ def _finish(text: str) -> str:
     return "\n".join(lines)
 
 
+def _trim_breaks(text: str) -> str:
+    """text without whitespace or hard breaks (backslash, newline) at its ends."""
+    start, end = 0, len(text)
+    while start < end:
+        if text[start].isspace():
+            start += 1
+        elif text.startswith("\\\n", start):
+            start += 2
+        else:
+            break
+    while end > start:
+        if text.endswith("\\\n", start, end):
+            end -= 2
+        elif text[end - 1].isspace():
+            end -= 1
+        else:
+            break
+    return text[start:end]
+
+
 def _longest_run(text: str, char: str) -> int:
     return max((len(m) for m in re.findall(f"{re.escape(char)}+", text)), default=0)
 
@@ -583,7 +645,8 @@ def _code_span(text: str, in_table: bool) -> str:
     if in_table:
         text = text.replace("|", "\\|")
     fence = "`" * (_longest_run(text, "`") + 1)
-    pad = " " if text[:1] == "`" or text[-1:] == "`" or (text[:1] == text[-1:] == " ") else ""
+    edge_space = text.startswith(" ") and text.endswith(" ")
+    pad = " " if text.startswith("`") or text.endswith("`") or edge_space else ""
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
