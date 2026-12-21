@@ -1,10 +1,14 @@
 name: Build
 
-# Manual or on a version tag: macOS runners cost 10x minutes on private repos.
+# Manual or on a version tag.
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
+
+# Read-only unless a job asks for more (the release job, to publish).
+permissions:
+  contents: read
 
 jobs:
   build:

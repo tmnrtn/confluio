@@ -1,0 +1,13 @@
+# Proposes updates to pinned dependencies as pull requests, so each one is reviewed (and run
+# through CI) rather than arriving unannounced.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
