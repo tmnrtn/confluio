@@ -224,3 +224,7 @@ publishes them as a release:
 # bump __version__ in src/confluio/__init__.py and version in pyproject.toml
 git tag v0.5.0 && git push origin v0.5.0
 ```
+
+## Licence
+
+[MIT](LICENSE).
