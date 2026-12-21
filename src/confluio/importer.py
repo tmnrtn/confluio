@@ -3,7 +3,7 @@ existing ones."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,6 +34,7 @@ class ImportResult:
     attachments: int = 0  # images uploaded
     warnings: list[str] = field(default_factory=list)
     error: str = ""  # set when the page wasn't created or updated
+    status: int | None = None  # the HTTP status Confluence refused it with, if any
 
 
 def read_markdown(path: Path) -> str:
@@ -90,7 +91,7 @@ def import_files(
     progress: Callable[[int, int], None] = lambda done, total: None,
     pages: dict[Path, str] | None = None,
     targets: dict[Path, str] | None = None,
-    overwrite: bool = False,
+    overwrite: bool | Collection[Path] = False,
 ) -> list[ImportResult]:
     """Send one page per (Markdown file, title), in order, each followed by
     the upload of the local images it references.
@@ -99,7 +100,8 @@ def import_files(
     title and content; the others become new pages in the space, under the
     parent if given. A file exported from that page (see exporter.py)
     carries the version it was exported at: if the page has changed since,
-    it is left alone unless overwrite. After sending, such a file's front
+    it is left alone unless overwrite (True for every file, or the files
+    it may overwrite). After sending, such a file's front
     matter is updated to the page's new version, ready for the next round.
 
     Problems with the batch as a whole (titles, space, parent, markup) raise
@@ -141,11 +143,12 @@ def import_files(
         page_id = page_ids.get(path)
         try:
             if page_id:
-                page = _update(client, page_id, result, text, page_body, overwrite)
+                allowed = overwrite if isinstance(overwrite, bool) else path in overwrite
+                page = _update(client, page_id, result, text, page_body, allowed)
             else:
                 page = client.create_page(space["id"], result.title, page_body.storage, parent_id)
         except ConfluenceError as e:
-            result.error = str(e)
+            result.error, result.status = str(e), e.status
             done += 1 + len(page_body.attachments)
             progress(done, total)
             continue
@@ -193,7 +196,7 @@ def _update(
         if base.isdigit() and int(base) != version and not overwrite:
             raise ConfluenceError(
                 f"Page changed in Confluence since this file was exported (version {base}, "
-                f"now {version}). Export it again and redo the edits, or tick Overwrite"
+                f"now {version}). Export it again and redo the edits, or choose to overwrite them"
             )
     result.updated = True
     return client.update_page(page_id, result.title, page_body.storage, version + 1, UPDATE_MESSAGE)
