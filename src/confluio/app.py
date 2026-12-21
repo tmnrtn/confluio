@@ -94,6 +94,8 @@ from .widgets import (
 TOKEN_URL = "https://id.atlassian.com/manage-profile/security/api-tokens"
 HELP_URL = "https://github.com/tmnrtn/confluio#importing-markdown"
 CONNECT, IMPORT, EXPORT = range(3)
+IMPORT_MARKDOWN = "Import Markdown"
+SEND_SHORTCUT = "Ctrl+Enter"  # runs the view's primary action
 
 
 class Worker(QThread):
@@ -265,7 +267,7 @@ class MainWindow(QMainWindow):
         nav_row = QHBoxLayout(nav)
         nav_row.setContentsMargins(3, 3, 3, 3)
         nav_row.setSpacing(2)
-        self.nav_import = CountButton("Import Markdown", "upload")
+        self.nav_import = CountButton(IMPORT_MARKDOWN, "upload")
         self.nav_export = CountButton("Export pages", "download")
         self.nav = QButtonGroup(self)
         for i, nav_button in ((IMPORT, self.nav_import), (EXPORT, self.nav_export)):
@@ -303,7 +305,7 @@ class MainWindow(QMainWindow):
         bindings = [
             ("Ctrl+O", self.choose_markdown),
             ("Ctrl+Return", self._primary_action),
-            ("Ctrl+Enter", self._primary_action),
+            (SEND_SHORTCUT, self._primary_action),
             ("Ctrl+1", lambda: self._show_view(IMPORT)),
             ("Ctrl+2", lambda: self._show_view(EXPORT)),
             ("Ctrl+L", self.activity_btn.toggle),
@@ -406,7 +408,7 @@ class MainWindow(QMainWindow):
             (
                 "upload",
                 "accent",
-                "Import Markdown",
+                IMPORT_MARKDOWN,
                 "One page per file, with its images, and links between files kept as links "
                 "between pages.",
             ),
@@ -845,14 +847,14 @@ class MainWindow(QMainWindow):
         self.import_back.hide()
         row.addWidget(self.import_back)
         self.import_btn = button("Create pages", "primary")
-        self.import_btn.setToolTip("Ctrl+Enter")
+        self.import_btn.setToolTip(SEND_SHORTCUT)
         self.import_btn.clicked.connect(self.run_import)
         row.addWidget(self.import_btn)
         return bar
 
     def choose_markdown(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "Import Markdown", "", "Markdown (*.md *.markdown *.mdown *.mkd);;All files (*)"
+            self, IMPORT_MARKDOWN, "", "Markdown (*.md *.markdown *.mdown *.mkd);;All files (*)"
         )
         if paths:
             self._show_view(IMPORT)
@@ -1093,21 +1095,26 @@ class MainWindow(QMainWindow):
             if not ok:
                 row.set_resolved(f"Couldn't open this page: {html.escape(page)}", "error")
                 return
-            version = (page.get("version") or {}).get("number", "")
-            space = self._space_name(page.get("spaceId"))
-            where = f" in {html.escape(space)}" if space else ""
-            title = html.escape(page.get("title", ""))
-            exported = row.exported_version if self._target_is_export(row) else ""
-            if exported.isdigit() and str(version) != exported:
-                row.set_resolved(
-                    f"<b>{title}</b>{where} was edited in Confluence since you exported it "
-                    f"(version {exported}, now {version}).",
-                    "warning",
-                )
-            else:
-                row.set_resolved(f"✓ <b>{title}</b>{where}, at version {version}.", "success")
+            self._show_target_page(row, page)
 
         self.lookups.page(page_id, found)
+
+    def _show_target_page(self, row: FileRow, page: dict) -> None:
+        """Say which page a file will update, and whether it changed since
+        the file was exported from it."""
+        version = (page.get("version") or {}).get("number", "")
+        space = self._space_name(page.get("spaceId"))
+        where = f" in {html.escape(space)}" if space else ""
+        title = html.escape(page.get("title", ""))
+        exported = row.exported_version if self._target_is_export(row) else ""
+        if exported.isdigit() and str(version) != exported:
+            row.set_resolved(
+                f"<b>{title}</b>{where} was edited in Confluence since you exported it "
+                f"(version {exported}, now {version}).",
+                "warning",
+            )
+        else:
+            row.set_resolved(f"✓ <b>{title}</b>{where}, at version {version}.", "success")
 
     def _resolve_all(self) -> None:
         for row in self.rows.values():
@@ -1121,12 +1128,7 @@ class MainWindow(QMainWindow):
         warnings = getattr(row, "warnings", [])
         warning = "; ".join(warnings)
         if path in self.created and result is not None:
-            images = f" with {_count(result.attachments, 'image')}" if result.attachments else ""
-            done = f"Updated to v{result.version}" if result.updated else "Created"
-            row.set_status("check", "success", done, "success", warning)
-            row.file_label.setText(f"{path.name} · sent{images}")
-            row.open_btn.setVisible(True)
-            row.fix_btn.hide()
+            _show_sent(row, result, warning)
             return
         row.file_label.setText(
             path.name + (" · exported from Confluence" if row.exported_id else "")
@@ -1184,24 +1186,10 @@ class MainWindow(QMainWindow):
         self.import_back.hide()
         names = {p: t.strip() or p.stem for p, t in pending}
         if not pending:
-            self.import_btn.setText("Create pages")
-            self.import_btn.setEnabled(False)
-            if self.files:
-                self._footer(self.import_summary, f"All {_count(len(self.files), 'page')} sent.")
-                self._footer(self.import_detail, "Add more files, or clear the sent ones.")
-            else:
-                self._footer(self.import_summary, "")
-                self._footer(self.import_detail, "Add Markdown files to see what will be created.")
+            self._show_nothing_to_import()
             return
         self.import_btn.setEnabled(not self._busy())
-        if failed and len(failed) == len(pending):
-            self.import_btn.setText(f"Retry {_count(len(failed), 'page')}…")
-        elif creates and updates:
-            self.import_btn.setText(f"Create {len(creates)}, update {len(updates)}…")
-        elif updates:
-            self.import_btn.setText(f"Update {_count(len(updates), 'page')}…")
-        else:
-            self.import_btn.setText(f"Create {_count(len(creates), 'page')}…")
+        self.import_btn.setText(_import_action(len(pending), failed, creates, updates))
 
         if failed:
             sent = len(self.files) - len(pending)
@@ -1220,6 +1208,16 @@ class MainWindow(QMainWindow):
             self._footer(self.import_detail, self.import_problem, "error")
         else:
             self._footer(self.import_detail, detail)
+
+    def _show_nothing_to_import(self) -> None:
+        self.import_btn.setText("Create pages")
+        self.import_btn.setEnabled(False)
+        if self.files:
+            self._footer(self.import_summary, f"All {_count(len(self.files), 'page')} sent.")
+            self._footer(self.import_detail, "Add more files, or clear the sent ones.")
+        else:
+            self._footer(self.import_summary, "")
+            self._footer(self.import_detail, "Add Markdown files to see what will be created.")
 
     def _plan(self, creates: list[Path], updates: list[Path], names: dict[Path, str]) -> str:
         parts = []
@@ -1432,22 +1430,7 @@ class MainWindow(QMainWindow):
             if result.error:
                 self._log(f"{path.name}: {result.error}", "error")
             else:
-                self.created[path] = result.url
-                images = (
-                    f" with {_count(result.attachments, 'image')}" if result.attachments else ""
-                )
-                done = (
-                    f"Updated '{result.title}' to version {result.version}"
-                    if result.updated
-                    else f"Created '{result.title}'"
-                )
-                self._log(f"{done}{images}", "ok", result.url)
-                try:  # its front matter now records the new version
-                    self.sent_text[path] = self.texts[path] = read_markdown(path)
-                except (OSError, UnicodeDecodeError):
-                    pass
-                if path in self.rows:
-                    self._read_exported(self.rows[path], self.texts.get(path, ""))
+                self._record_sent(result)
             if path in self.rows:
                 self.rows[path].warnings = result.warnings
                 self._refresh_row(self.rows[path])
@@ -1461,6 +1444,24 @@ class MainWindow(QMainWindow):
         elif self.current is not None:
             self._show_preview(self.current)
         self._refresh_import()
+
+    def _record_sent(self, result: ImportResult) -> None:
+        """Log a page that was sent, and reread its file."""
+        path = result.path
+        self.created[path] = result.url
+        images = f" with {_count(result.attachments, 'image')}" if result.attachments else ""
+        done = (
+            f"Updated '{result.title}' to version {result.version}"
+            if result.updated
+            else f"Created '{result.title}'"
+        )
+        self._log(f"{done}{images}", "ok", result.url)
+        try:  # its front matter now records the new version
+            self.sent_text[path] = self.texts[path] = read_markdown(path)
+        except (OSError, UnicodeDecodeError):
+            pass
+        if path in self.rows:
+            self._read_exported(self.rows[path], self.texts.get(path, ""))
 
     def _use_existing_page(self, row: FileRow) -> None:
         """After 'a page with this title already exists': point the file at
@@ -1633,7 +1634,7 @@ class MainWindow(QMainWindow):
         self.export_progress.hide()
         row.addWidget(self.export_progress)
         self.export_btn = button("Export", "primary")
-        self.export_btn.setToolTip("Ctrl+Enter")
+        self.export_btn.setToolTip(SEND_SHORTCUT)
         self.export_btn.clicked.connect(self.run_export)
         row.addWidget(self.export_btn)
         return bar
@@ -1773,39 +1774,13 @@ class MainWindow(QMainWindow):
                 set_badge(row.badge, "", "neutral")
 
         n = len(send)
-        self.export_btn.setText(
-            (f"Save {_count(n, 'PDF')}" if pdf else f"Export {_count(n, 'page')}")
-            if n
-            else "Export"
-        )
+        self.export_btn.setText(_export_action(n, pdf))
         self.export_btn.setEnabled(bool(n) and not self._busy())
-        where = _tilde(folder) if folder else "…"
-        titles = [r.title or r.text for r in send]
-        what = titles[0] if n == 1 else _count(n, "page")
-        if n:
-            summary = (
-                f"Save {what} as PDF to {where}" if pdf else f"Export {what} as Markdown to {where}"
-            )
-        elif skipped:
-            summary = "Nothing to export: every file is already there."
-        else:
-            summary = ""
-        notes = []
-        if skipped and n:
-            names = _join([r.title for r in skipped])
-            notes.append(f"{names} {'is' if len(skipped) == 1 else 'are'} skipped (already there).")
-        elif skipped:
-            notes.append("Tick Replace files already there to save them again.")
-        if left_out:
-            notes.append(f"{_count(len(left_out), 'link')} left out.")
-        if not rows:
-            notes.append("Add the pages to export.")
-        elif n and not folder:
-            notes.append("Choose a folder to save them in.")
-        self._footer(self.export_summary, summary)
+        self._footer(self.export_summary, _export_summary(send, skipped, folder, pdf))
         if self.export_problem:
             self._footer(self.export_detail, self.export_problem, "error")
         else:
+            notes = _export_notes(bool(rows), n, skipped, left_out, folder)
             self._footer(self.export_detail, " ".join(notes))
 
     def run_export(self) -> None:
@@ -1852,32 +1827,38 @@ class MainWindow(QMainWindow):
                     set_tile(row.tile, "x", "danger")
                     set_badge(row.badge, "Not saved", "danger")
                 continue
-            for warning in result.warnings:
-                self._log(f"{result.path.name}: {warning}", "warn")
-            details = [_count(result.images, "image")] if result.images else []
-            if result.raw:
-                details.append(f"{result.raw} parts kept as Confluence markup")
-            extra = f" ({', '.join(details)})" if details else ""
-            self._log(
-                f"Exported {name}{extra}", "ok", QUrl.fromLocalFile(str(result.path)).toString()
-            )
-            if row is not None:
-                row.path = result.path
-                row.show_page(result.title, f"Saved as {result.path.name}{extra}")
-                set_tile(row.tile, "check", "success")
-                set_badge(row.badge, "Saved", "success")
-                row.open_btn.show()
+            self._record_saved(result, name, row)
             saved.append(result.path)
         if len(results) > 1:
             self._log(f"Exported {len(saved)} of {_count(len(results), 'page')}")
         markdown = [p for p in saved if p.suffix == ".md"]
         if markdown and self.export_to_import.isChecked():
-            for path in markdown:  # a fresh export replaces the file's old row
-                if path in self.files:
-                    self._remove([path])
-            self.add_markdown(markdown)
-            self._log(f"{_count(len(markdown), 'file')} ready to send back on Import")
+            self._import_exported(markdown)
         self._refresh_export()
+
+    def _record_saved(self, result: ExportResult, name: str, row: PageRow | None) -> None:
+        """Log a page that was saved, and show it on its row."""
+        for warning in result.warnings:
+            self._log(f"{result.path.name}: {warning}", "warn")
+        details = [_count(result.images, "image")] if result.images else []
+        if result.raw:
+            details.append(f"{result.raw} parts kept as Confluence markup")
+        extra = f" ({', '.join(details)})" if details else ""
+        self._log(f"Exported {name}{extra}", "ok", QUrl.fromLocalFile(str(result.path)).toString())
+        if row is not None:
+            row.path = result.path
+            row.show_page(result.title, f"Saved as {result.path.name}{extra}")
+            set_tile(row.tile, "check", "success")
+            set_badge(row.badge, "Saved", "success")
+            row.open_btn.show()
+
+    def _import_exported(self, markdown: list[Path]) -> None:
+        """Add freshly exported files to Import, ready to send back."""
+        for path in markdown:  # a fresh export replaces the file's old row
+            if path in self.files:
+                self._remove([path])
+        self.add_markdown(markdown)
+        self._log(f"{_count(len(markdown), 'file')} ready to send back on Import")
 
     # --- activity ---------------------------------------------------------
 
@@ -2037,6 +2018,62 @@ def parse_page_id_safe(text: str) -> str:
         return parse_page_id(text)
     except ValueError:
         return ""
+
+
+def _export_action(n: int, pdf: bool) -> str:
+    """The export button's text for n pages to save."""
+    if not n:
+        return "Export"
+    return f"Save {_count(n, 'PDF')}" if pdf else f"Export {_count(n, 'page')}"
+
+
+def _export_summary(send: list[PageRow], skipped: list[PageRow], folder: str, pdf: bool) -> str:
+    n = len(send)
+    if not n:
+        return "Nothing to export: every file is already there." if skipped else ""
+    where = _tilde(folder) if folder else "…"
+    what = (send[0].title or send[0].text) if n == 1 else _count(n, "page")
+    return f"Save {what} as PDF to {where}" if pdf else f"Export {what} as Markdown to {where}"
+
+
+def _export_notes(
+    has_rows: bool, n: int, skipped: list[PageRow], left_out: list[PageRow], folder: str
+) -> list[str]:
+    """What the export footer says about the pages beyond what's sent."""
+    notes = []
+    if skipped and n:
+        names = _join([r.title for r in skipped])
+        notes.append(f"{names} {'is' if len(skipped) == 1 else 'are'} skipped (already there).")
+    elif skipped:
+        notes.append("Tick Replace files already there to save them again.")
+    if left_out:
+        notes.append(f"{_count(len(left_out), 'link')} left out.")
+    if not has_rows:
+        notes.append("Add the pages to export.")
+    elif n and not folder:
+        notes.append("Choose a folder to save them in.")
+    return notes
+
+
+def _import_action(pending: int, failed: list, creates: list, updates: list) -> str:
+    """The import button's text for the files still to send."""
+    if failed and len(failed) == pending:
+        return f"Retry {_count(len(failed), 'page')}…"
+    if creates and updates:
+        return f"Create {len(creates)}, update {len(updates)}…"
+    if updates:
+        return f"Update {_count(len(updates), 'page')}…"
+    return f"Create {_count(len(creates), 'page')}…"
+
+
+def _show_sent(row: FileRow, result: ImportResult, warning: str) -> None:
+    """Show on a file's row that it was sent, and how."""
+    images = f" with {_count(result.attachments, 'image')}" if result.attachments else ""
+    done = f"Updated to v{result.version}" if result.updated else "Created"
+    row.set_status("check", "success", done, "success", warning)
+    row.file_label.setText(f"{row.path.name} · sent{images}")
+    row.open_btn.setVisible(True)
+    row.fix_btn.hide()
 
 
 def _title_clash(result: ImportResult) -> bool:

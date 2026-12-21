@@ -209,12 +209,7 @@ class _Printable:
 
         kind = _panel_kind(node) if node.tag in ("div", "section", "aside") else None
         if kind:
-            background, border = PANELS.get(kind, PANELS["panel"])
-            if kind == "panel":  # a custom panel brings its own colours
-                inner = [c for c in node.children if isinstance(c, Node)]
-                for n in [node, *inner]:
-                    background = _css(n.attrs.get("style", "")).get("background-color", background)
-            return [_box(self.children(node), background, border)]
+            return [self.panel(node, kind)]
         if node.tag == "div" and "columnLayout" in node.classes:
             return self.columns(node)
 
@@ -241,13 +236,18 @@ class _Printable:
             }
             return [node]
         if node.tag in ("td", "th"):
-            colour = node.attrs.get("data-highlight-colour", "")
-            keep = {k: v for k, v in node.attrs.items() if k in ("colspan", "rowspan")}
-            if re.fullmatch(r"#[0-9a-fA-F]{3,6}|[a-z]+", colour):
-                keep["bgcolor"] = colour
-            node.attrs = keep
+            node.attrs = _cell_attrs(node)
         self.restyle(node, style)
         return [node]
+
+    def panel(self, node: Node, kind: str) -> Node:
+        """A panel macro (info, note, ...) as a box in its colours."""
+        background, border = PANELS.get(kind, PANELS["panel"])
+        if kind == "panel":  # a custom panel brings its own colours
+            inner = [c for c in node.children if isinstance(c, Node)]
+            for n in [node, *inner]:
+                background = _css(n.attrs.get("style", "")).get("background-color", background)
+        return _box(self.children(node), background, border)
 
     def restyle(self, node: Node, style: dict[str, str]) -> None:
         """Keep the CSS Qt can use and that can't push content off the page
@@ -315,6 +315,15 @@ class _Printable:
         table = Node("table", {"width": "100%", "cellspacing": "0", "cellpadding": "6"})
         table.children = [row]
         return [table]
+
+
+def _cell_attrs(node: Node) -> dict[str, str]:
+    """A table cell's spans, and its highlight colour if it has one."""
+    colour = node.attrs.get("data-highlight-colour", "")
+    keep = {k: v for k, v in node.attrs.items() if k in ("colspan", "rowspan")}
+    if re.fullmatch(r"#[0-9a-fA-F]{3,6}|[a-z]+", colour):
+        keep["bgcolor"] = colour
+    return keep
 
 
 def printable(html: str, base: str, image: ImageFetcher) -> str:
@@ -408,7 +417,7 @@ BASELINES = {
 def _font_size(*elements) -> float:
     for element in elements:
         for text in (element.get("font-size", ""), _css(element.get("style", "")).get("font", "")):
-            match = re.search(r"(\d+(?:\.\d+)?)px", text)
+            match = re.search(r"(?<!\d)(\d+(?:\.\d+)?)px", text)
             if match:
                 return float(match[1])
     return 16.0
@@ -433,13 +442,7 @@ def svg_for_qt(data: bytes) -> bytes:
     changed = False
     for text in list(root.iter(f"{{{SVG}}}text")):
         spans = list(text)
-        positioned = [s for s in spans if s.get("x") is not None or s.get("y") is not None]
-        if (
-            not positioned
-            or (text.text or "").strip()
-            or any(s.tag != f"{{{SVG}}}tspan" or len(s) or (s.tail or "").strip() for s in spans)
-            or any(re.search(r"[\s,]", s.get(a, "")) for s in spans for a in ("x", "y"))
-        ):
+        if not _positioned_lines(text, spans):
             continue
         parent = parents[text]
         index = list(parent).index(text)
@@ -466,6 +469,18 @@ def svg_for_qt(data: bytes) -> bytes:
     ET.register_namespace("", SVG)
     ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
     return ET.tostring(root)
+
+
+def _positioned_lines(text, spans: list) -> bool:
+    """Whether a <text> is only <tspan>s of plain text, some of them placed
+    at a single x or y of their own."""
+    positioned = [s for s in spans if s.get("x") is not None or s.get("y") is not None]
+    return not (
+        not positioned
+        or (text.text or "").strip()
+        or any(s.tag != f"{{{SVG}}}tspan" or len(s) or (s.tail or "").strip() for s in spans)
+        or any(re.search(r"[\s,]", s.get(a, "")) for s in spans for a in ("x", "y"))
+    )
 
 
 def _decode(data: bytes, width: int | None, widest: int):

@@ -121,7 +121,9 @@ def set_prop(widget: QWidget, name: str, value) -> None:
 def apply(app: QApplication, dark: bool | None = None) -> None:
     """Style the application for the system's colour scheme (or the one given)."""
     global _current
-    _current = dict(DARK if (is_dark() if dark is None else dark) else LIGHT)
+    if dark is None:
+        dark = is_dark()
+    _current = dict(DARK if dark else LIGHT)
     app.setStyle("Fusion")
     app.setPalette(palette(_current))
     app.setStyleSheet(stylesheet(_current, _write_assets(_current)))

@@ -77,7 +77,8 @@ def test_main_window_imports_several_files(window, tmp_path, monkeypatch):
     assert '<ac:parameter ac:name="language">python</ac:parameter>' in storage
     assert 'ri:content-title="faq"' in storage
     preview = window.preview.toPlainText()
-    assert preview.startswith("Setup guide") and preview.count("Setup guide") == 1
+    assert preview.startswith("Setup guide")
+    assert preview.count("Setup guide") == 1
 
     # editing a title updates the preview: the heading stays, links follow
     window.rows[faq].set_title("FAQ")
@@ -134,8 +135,10 @@ def test_main_window_imports_several_files(window, tmp_path, monkeypatch):
     assert window._space_key() == "OPS"
 
     window.remove_selected()
-    assert window.files == [] and not window.dropzone.isHidden()
-    assert window.import_btn.text() == "Create pages" and not window.import_btn.isEnabled()
+    assert window.files == []
+    assert not window.dropzone.isHidden()
+    assert window.import_btn.text() == "Create pages"
+    assert not window.import_btn.isEnabled()
 
 
 def test_exported_files_are_ready_to_update(window, tmp_path):
@@ -158,7 +161,8 @@ def test_exported_files_are_ready_to_update(window, tmp_path):
     assert "9: 404 Not found" in log
     assert window.files == [plan]
     row = window.rows[plan]
-    assert row.is_existing() and row.target() == url
+    assert row.is_existing()
+    assert row.target() == url
     assert row.badge.text() == "Updates v7"
     assert window.import_btn.text() == "Update 1 page…"
     assert window.import_summary.text() == "Update Plan"
@@ -295,10 +299,12 @@ def test_export_checks_the_pages_before_sending(window, tmp_path, monkeypatch):
     assert asked == {"pages": [link], "replace": True, "pdf": False}
     assert window.export_rows[0].badge.text() == "Saved"
     assert window.files == []  # not added to Import, as asked
-    assert window.export_btn.text() == "Export" and not window.export_btn.isEnabled()
+    assert window.export_btn.text() == "Export"
+    assert not window.export_btn.isEnabled()
 
     window.clear_export_pages()
-    assert window.export_rows == [] and not window.pages_empty.isHidden()
+    assert window.export_rows == []
+    assert not window.pages_empty.isHidden()
 
 
 def test_activity_counts_problems_while_hidden(window):
@@ -312,7 +318,8 @@ def test_activity_counts_problems_while_hidden(window):
     assert not window.activity.isHidden()
     assert window.activity_btn.count_label.isHidden()
     text = window.log.toPlainText()
-    assert "Something isn't right" in text and "&#x27;" not in text  # escaped only once
+    assert "Something isn't right" in text
+    assert "&#x27;" not in text  # escaped only once
 
 
 def test_signing_in_shows_who_and_loads_the_spaces(window, monkeypatch):
@@ -361,6 +368,7 @@ def test_a_title_clash_can_update_that_page_instead(window, tmp_path, monkeypatc
     monkeypatch.setattr(app.ConfluenceClient, "page_url", lambda self, page: "https://p/5")
     connect_offline(window, monkeypatch)
     row.fix_btn.click()
-    assert row.is_existing() and row.target() == "https://p/5"
+    assert row.is_existing()
+    assert row.target() == "https://p/5"
     assert row.badge.text() == "Updates a page"
     assert window.import_btn.text() == "Update 1 page…"
