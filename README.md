@@ -213,7 +213,10 @@ As with Markdown, an existing PDF of the same name is only replaced if you tick
 QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q
 ```
 
-CI runs the same on every push and PR. **Build** (manual, or on a `v*` tag)
+CI runs the same on every push and PR. Every push to main is also analysed,
+with test coverage, on the self-hosted SonarQube server (`sq.tmnrtn.com`,
+project `tmnrtn_confluio`) by `.github/workflows/sonarqube.yml`, which runs
+`scripts/sonar.sh`; locally: `op run --env-file sonar.env -- scripts/sonar.sh`. **Build** (manual, or on a `v*` tag)
 makes the Windows installer, macOS disk image and Linux binary; a tag also
 publishes them as a release:
 
