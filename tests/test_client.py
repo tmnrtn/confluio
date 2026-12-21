@@ -237,3 +237,15 @@ def test_fetch_gets_attachments_through_the_rest_api():
     assert len([r for r in responses.calls if "attachments?" in r.request.url]) == 1  # cached
     with pytest.raises(ConfluenceError, match="gone.png isn't attached to page 42"):
         c.fetch(f"{BASE}/download/attachments/42/gone.png")
+
+
+@responses.activate
+def test_page_by_title_asks_the_space():
+    responses.get(
+        f"{BASE}/api/v2/spaces/7/pages",
+        json={"results": [{"id": "5", "title": "Plan"}]},
+        match=[responses.matchers.query_param_matcher({"title": "Plan", "limit": "1"})],
+    )
+    responses.get(f"{BASE}/api/v2/spaces/8/pages", json={"results": []})
+    assert client().page_by_title("7", "Plan")["id"] == "5"
+    assert client().page_by_title("8", "Plan") is None

@@ -16,9 +16,15 @@ for Jira; the same token works for both.
 - **Save pages as PDF**, to read, print or share, with their images, panels,
   tables and code blocks.
 
-The token is stored only if you tick *Remember token*, and then in the OS
+The first time, confluio asks for your site, email and token. After that
+the header shows who you're connected as; click it to change the connection.
+The token is stored only if you tick *Remember the token*, and then in the OS
 credential store (Windows Credential Manager, macOS Keychain, Secret Service
 on Linux), never in a settings file.
+
+confluio follows your system's light or dark appearance. **Activity** (in the
+header, or Ctrl+L) lists everything it has done, with links; its count shows
+warnings and errors you haven't seen yet.
 
 ## Running
 
@@ -46,19 +52,25 @@ python -m venv .venv
 
 | | |
 |---|---|
-| **Files** | **Add files…** (select several at once) or drop them on the window. They're listed, and created, in file-name order. **Remove** / **Clear** take them off the list. |
-| **Page title** | Suggested from each file: a front matter `title:`, else a `#` heading that opens the file, else the file name. Double-click to edit. A leading `#` heading that matches the title is left out of the body, since Confluence shows the title above it. Two files can't share a title. |
-| **Space** | Type the space key, or **Load spaces** to pick from the ones you can see. |
-| **Update page** | Blank creates a new page. A page's URL (or id) replaces that page's title and content instead, as a new version; it stays where it is, so space and parent don't apply. Filled in for files exported from Confluence (see below). Double-click to edit. |
-| **Parent page** | Optional. Paste the parent's URL (or its id). It must be in the same space. Every new page in the batch goes under it; blank puts them at the top of the space. |
+| **Files** | **Choose files…** / **Add files…** (Ctrl+O, several at once) or drop them on the window. They're listed, and created, in file-name order. The **×** on a row (or Delete) takes it off the list; **Clear all** empties it. |
+| **Page title** | Suggested from each file: a front matter `title:`, else a `#` heading that opens the file, else the file name. Select a file to edit it. A leading `#` heading that matches the title is left out of the body, since Confluence shows the title above it. Two files can't share a title. |
+| **Send to** | *A new page*, or *An existing page*: paste its URL (or id) and the file replaces that page's title and content, as a new version; it stays where it is, so space and parent don't apply. Set for files exported from Confluence (see below). Once connected, confluio shows the page's title and version, so you can check it's the right one. |
+| **Space** | Where the new pages go. Your spaces load when you connect; pick one, or type a key. |
+| **Under page** | Optional. Paste the parent's URL (or its id); its title is shown. It must be in the same space. Every new page in the batch goes under it; blank puts them at the top of the space. |
 
-Select a file to see its **Preview**, and in **Storage format** exactly what
-will be sent.
+Each row says what will happen to its file (*New page*, *Updates v7*) and
+any warning about it, such as a link to a file that isn't in the import.
+Select a file to see it *As it will look*, with its title, and in *What gets
+sent* exactly what goes to Confluence.
 
-The **Result** column shows each new page's link (double-click to open it) or
-why it failed. A file that fails doesn't stop the rest. Fix the problem
-(usually a title already used in the space) and press **Create** again: only
-the files not yet created are sent.
+The footer says what the button will do (*Create 2 pages in ENG under Team
+handbook, and update Onboarding*); pressing it (or Ctrl+Enter) asks once more
+before anything is sent. Each row then shows how it went, with **Open** for
+the page. A file that fails doesn't stop the rest: its row says why and the
+button becomes **Retry**, sending only the files not yet sent. If the title
+is already used in the space, rename the file's page, or press **Update the
+page with that title instead**. **Clear sent** takes the sent files off the
+list. A sent file you edit afterwards is ready to send again.
 
 What converts:
 
@@ -94,13 +106,16 @@ changed one becomes a new version of that attachment.
 
 ## Exporting and updating pages
 
-On **Export pages**, paste one or more page URLs, choose a folder, leave
-*Save as* on **Markdown** and press **Export**. Each page becomes `<title>.md`, with the images it shows saved in
-`<title>.assets/`. With *Add the files to Import Markdown* ticked they're put
+On **Export pages**, paste one or more page URLs (several at once is fine);
+each is checked as you add it and shows the page's title, and a link that
+isn't a page is left out. Choose a folder, leave *Save as* on **Markdown** and
+press **Export**. Each page becomes `<title>.md`, with the images it shows
+saved in `<title>.assets/`. With *Put the files on Import* ticked they're put
 straight on the import list, each set to update its page.
 
 Edit the files, then press **Update** on **Import Markdown**. The preview
-re-reads a file whenever you select it, so you see your latest edits.
+re-reads a file whenever you select it, or come back to the window, so you
+see your latest edits.
 
 The front matter records where the file came from:
 
@@ -115,14 +130,16 @@ confluence_url: https://acme.atlassian.net/wiki/spaces/ENG/pages/123456/Release+
 
 - **Someone edited the page since?** If the page is no longer at the
   exported version, the update is refused so their edits aren't lost.
-  Export again and redo yours, or tick *Overwrite changes made in Confluence*.
+  Export again and redo yours, or choose *Overwrite them* on that file's row
+  (confluio also warns there, once connected, that the page has moved on).
 - After an update, the file's `confluence_version` moves on to the new
   version, so you can edit and update again without re-exporting.
 - A file exported from one site is refused if you're connected to another:
   the same page id there is a different page.
 - Change `title:` (or the title in the list) to rename the page.
 - Export doesn't overwrite a file already in the folder (it may hold edits
-  not yet sent) unless you tick *Replace files already in the folder*.
+  not yet sent) unless you tick *Replace files already there*; the page's row
+  says *File already there*.
 
 What Markdown can say is written as Markdown: headings, paragraphs,
 emphasis, lists, quotes, links, code blocks, images, task lists, links to
@@ -187,7 +204,7 @@ on the way:
 - Emoji are shown as text, so how they look depends on your fonts.
 
 As with Markdown, an existing PDF of the same name is only replaced if you tick
-*Replace files already in the folder*.
+*Replace files already there*.
 
 ## Development
 
@@ -202,5 +219,5 @@ publishes them as a release:
 
 ```bash
 # bump __version__ in src/confluio/__init__.py and version in pyproject.toml
-git tag v0.4.1 && git push origin v0.4.1
+git tag v0.5.0 && git push origin v0.5.0
 ```

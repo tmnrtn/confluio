@@ -132,6 +132,13 @@ class ConfluenceClient:
         params = {"body-format": "storage"} if body else None
         return self._request("GET", f"api/v2/pages/{page_id}", params=params)
 
+    def page_by_title(self, space_id: str, title: str) -> dict | None:
+        """The page with this title in a space, or None."""
+        found = self._request(
+            "GET", f"api/v2/spaces/{space_id}/pages", params={"title": title, "limit": 1}
+        ).get("results", [])
+        return found[0] if found else None
+
     def page_html(self, page_id: str) -> dict:
         """A page with its content as Confluence renders it for export (macros,
         mentions and links filled in), in page["body"]["export_view"]["value"]."""
