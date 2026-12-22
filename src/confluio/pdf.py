@@ -214,16 +214,10 @@ class _Printable:
             return self.columns(node)
 
         node.children = self.children(node)
-        if node.tag == "li" and "data-inline-task-id" in node.attrs:
-            box = "☑ " if "checked" in node.classes else "☐ "
-            node.children.insert(0, box)
-        if node.tag in ("ul", "ol") and "inline-task-list" in node.classes:
-            style["list-style-type"] = "none"
+        _mark_tasks(node, style)
         if node.tag == "span" and node.classes & {"status-macro", "aui-lozenge"}:
             return [self.lozenge(node)]
-        if "expand-control-text" in node.classes or "panelHeader" in node.classes:
-            node.tag = "b" if node.tag == "span" else node.tag
-            style["font-weight"] = "bold"
+        _bold_headers(node, style)
         if node.tag == "a":
             self.link(node)
         if node.tag == "table":
@@ -315,6 +309,22 @@ class _Printable:
         table = Node("table", {"width": "100%", "cellspacing": "0", "cellpadding": "6"})
         table.children = [row]
         return [table]
+
+
+def _mark_tasks(node: Node, style: dict[str, str]) -> None:
+    """Inline tasks get a check box in place of their list bullet."""
+    if node.tag == "li" and "data-inline-task-id" in node.attrs:
+        box = "☑ " if "checked" in node.classes else "☐ "
+        node.children.insert(0, box)
+    if node.tag in ("ul", "ol") and "inline-task-list" in node.classes:
+        style["list-style-type"] = "none"
+
+
+def _bold_headers(node: Node, style: dict[str, str]) -> None:
+    """Expand and panel titles in bold."""
+    if "expand-control-text" in node.classes or "panelHeader" in node.classes:
+        node.tag = "b" if node.tag == "span" else node.tag
+        style["font-weight"] = "bold"
 
 
 def _cell_attrs(node: Node) -> dict[str, str]:
