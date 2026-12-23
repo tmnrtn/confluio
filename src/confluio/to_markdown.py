@@ -192,11 +192,7 @@ class _Converter:
         tight = all(_tight(chunks) for chunks in entries)
         lines = []
         for n, chunks in enumerate(entries, start=int(start)):
-            if name == "ol":
-                marker = f"{n}{')' if alt else '.'} "
-            else:
-                marker = "* " if alt else "- "
-            lines.append(_list_item(marker, _render(chunks, tight)))
+            lines.append(_list_item(_marker(name, n, alt), _render(chunks, tight)))
         return [Chunk(name, ("\n" if tight else "\n\n").join(lines), alt)]
 
     def list_entries(self, el: ET.Element) -> list[list[Chunk]] | None:
@@ -211,14 +207,18 @@ class _Converter:
             if child == "li" and not _attrs(item):
                 entries.append(self.blocks(item))
             elif child in ("ul", "ol"):  # a list directly in a list: the old editor's nesting
-                if not entries:
-                    entries.append([])
-                last = entries[-1][-1] if entries[-1] else None
-                nested_alt = last is not None and last.kind == child and not last.alt
-                entries[-1].extend(self.list_block(item, nested_alt))
+                self.nest_list(entries, item, child)
             else:
                 return None
         return entries
+
+    def nest_list(self, entries: list[list[Chunk]], item: ET.Element, name: str) -> None:
+        """Add a list that sits directly in a list to the last item's blocks."""
+        if not entries:
+            entries.append([])
+        last = entries[-1][-1] if entries[-1] else None
+        nested_alt = last is not None and last.kind == name and not last.alt
+        entries[-1].extend(self.list_block(item, nested_alt))
 
     def tasks(self, el: ET.Element, alt: bool) -> str | None:
         lines = []
@@ -676,6 +676,13 @@ def _render(chunks: list[Chunk], tight: bool = False) -> str:
             out.append("\n" if tight and chunk.kind in ("ul", "ol") else "\n\n")
         out.append(text)
     return "".join(out)
+
+
+def _marker(name: str, n: int, alt: bool) -> str:
+    """The marker of item n of a list; alt picks the other delimiter or bullet."""
+    if name == "ol":
+        return f"{n}{')' if alt else '.'} "
+    return "* " if alt else "- "
 
 
 def _list_item(marker: str, body: str) -> str:

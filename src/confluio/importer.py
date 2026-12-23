@@ -131,11 +131,7 @@ def import_files(
         results.append(result)
         page_id = page_ids.get(path)
         try:
-            if page_id:
-                allowed = overwrite if isinstance(overwrite, bool) else path in overwrite
-                page = _update(client, page_id, result, text, page_body, allowed)
-            else:
-                page = client.create_page(space["id"], result.title, page_body.storage, parent_id)
+            page = _send(client, page_id, space, parent_id, result, text, page_body, overwrite)
         except ConfluenceError as e:
             result.error, result.status = str(e), e.status
             done += 1 + len(page_body.attachments)
@@ -154,6 +150,23 @@ def import_files(
             done += 1
             progress(done, total)
     return results
+
+
+def _send(
+    client: ConfluenceClient,
+    page_id: str | None,
+    space: dict | None,
+    parent_id: str,
+    result: ImportResult,
+    text: str,
+    page_body: Converted,
+    overwrite: bool | Collection[Path],
+) -> dict:
+    """Update the file's target page, or create a new page in the space."""
+    if page_id:
+        allowed = overwrite if isinstance(overwrite, bool) else result.path in overwrite
+        return _update(client, page_id, result, text, page_body, allowed)
+    return client.create_page(space["id"], result.title, page_body.storage, parent_id)
 
 
 def _check_markup(files: list[tuple[Path, str]], converted: list[Converted]) -> None:
