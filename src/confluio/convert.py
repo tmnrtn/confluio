@@ -61,7 +61,9 @@ PAGE_ID, VERSION, URL = "confluence_page_id", "confluence_version", "confluence_
 
 RAW = "{=confluence}"  # marks a fence or code span as storage format to pass through
 PAGE_LINK = "confluence-page:"
-IMAGE_ATTRS = re.compile(r'\{((?:\s*[A-Za-z][\w-]*=(?:"[^"]*"|[^\s"}]+(?=[\s}])))*)\s*\}')
+_ATTR_NAME = r"[A-Za-z][\w-]*"
+_ATTR_VALUE = r'(?:"[^"]*"|[^\s"}]+(?=[\s}]))'  # quoted, or bare up to a space or the brace
+IMAGE_ATTRS = re.compile(rf"\{{((?:\s*{_ATTR_NAME}={_ATTR_VALUE})*)\s*\}}")
 IMAGE_ATTR = re.compile(r'([A-Za-z][\w-]*)=(?:"([^"]*)"|([^\s"}]+))')
 TASK = re.compile(r"\[([ xX])\](?: +|$)")
 
