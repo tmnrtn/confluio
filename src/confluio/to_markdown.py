@@ -45,6 +45,9 @@ RICH = {"ac:rich-text-body", "ac:layout-cell"}
 # Attributes it's safe to drop (Confluence makes new ones)
 IGNORED = {"local-id", "ac:local-id", "ac:macro-id", "ac:schema-version"}
 HEADINGS = {f"h{n}": n for n in range(1, 7)}
+DELIMITERS = {
+    "strong": "**", "b": "**", "em": "*", "i": "*", "s": "~~", "del": "~~", "strike": "~~",
+}  # fmt: skip
 AC_NAME = "ac:name"  # a macro's name, or a macro parameter's
 
 
@@ -92,64 +95,69 @@ class _Converter:
         elements become paragraphs."""
         out: list[Chunk] = []
         run: list[str | ET.Element] = []
-
-        def add(chunk: Chunk) -> None:
-            if chunk.kind == "raw" and out and out[-1].kind == "raw":
-                out[-1] = Chunk("raw", f"{out[-1].text}\n{chunk.text}")
-                self.raw -= 1  # count blocks, not the pieces they're made of
-            else:
-                out.append(chunk)
-
-        def flush() -> None:
-            if run:
-                text = self.paragraph(run)
-                run.clear()
-                if text:
-                    add(Chunk("md", text))
-
         for item in items(el):
             if isinstance(item, str) or qname(item.tag) in INLINE:
                 run.append(item)
-            else:
-                flush()
-                for chunk in self.block(item, out[-1] if out else None):
-                    add(chunk)
-        flush()
+                continue
+            self.end_paragraph(run, out)
+            for chunk in self.block(item, out[-1] if out else None):
+                self.add_chunk(out, chunk)
+        self.end_paragraph(run, out)
         return out
+
+    def add_chunk(self, out: list[Chunk], chunk: Chunk) -> None:
+        if chunk.kind == "raw" and out and out[-1].kind == "raw":
+            out[-1] = Chunk("raw", f"{out[-1].text}\n{chunk.text}")
+            self.raw -= 1  # count blocks, not the pieces they're made of
+        else:
+            out.append(chunk)
+
+    def end_paragraph(self, run: list[str | ET.Element], out: list[Chunk]) -> None:
+        """Turn the inline content collected in `run` into a paragraph, and empty it."""
+        if not run:
+            return
+        text = self.paragraph(run)
+        run.clear()
+        if text:
+            self.add_chunk(out, Chunk("md", text))
 
     def block(self, el: ET.Element, before: Chunk | None) -> list[Chunk]:
         name = qname(el.tag)
-        extra = _attrs(el)
-        if name == "p" and not extra:
-            text = self.paragraph(items(el))
+        text = None if _attrs(el) else self.text_block(el, name)
+        if text is not None:
             return [Chunk("md", text)] if text else []
-        if name in HEADINGS and not extra and not _has(el, {"br"} | BLOCK):
+        if name in ("ul", "ol"):
+            return self.list_block(el, _alternates(before, name))
+        if name == "hr":
+            return [Chunk("md", "---")]
+        chunk = self.special_block(el, name, before)
+        return [chunk] if chunk else self.generic(el)
+
+    def text_block(self, el: ET.Element, name: str) -> str | None:
+        """A paragraph, heading or quote without attributes; None for anything else."""
+        if name == "p":
+            return self.paragraph(items(el))
+        if name in HEADINGS and not _has(el, {"br"} | BLOCK):
             text = self.paragraph(items(el))
             if text.endswith("#"):  # else it reads as a closing sequence
                 text = text[:-1] + "\\#"
-            return [Chunk("md", f"{'#' * HEADINGS[name]} {text}")] if text else []
-        if name in ("ul", "ol"):
-            alt = before is not None and before.kind == name and not before.alt
-            return self.list_block(el, alt)
-        if name == "blockquote" and not extra:
+            return f"{'#' * HEADINGS[name]} {text}" if text else ""
+        if name == "blockquote":
             text = _render(self.blocks(el))
-            return [Chunk("md", _prefix_lines(text, "> ", ">"))] if text else []
-        if name == "hr":
-            return [Chunk("md", "---")]
+            return _prefix_lines(text, "> ", ">") if text else ""
+        return None
+
+    def special_block(self, el: ET.Element, name: str, before: Chunk | None) -> Chunk | None:
+        """A table, code macro or task list, if Markdown can hold all of it."""
+        kind, text, alt = "md", None, False
         if name == "table":
-            table = self.table(el)
-            if table:
-                return [Chunk("md", table)]
-        if name == "ac:structured-macro" and attr(el, AC_NAME) == "code":
-            code = self.code(el)
-            if code:
-                return [Chunk("md", code)]
-        if name == "ac:task-list":
-            alt = before is not None and before.kind == "ul" and not before.alt
-            tasks = self.tasks(el, alt)
-            if tasks:
-                return [Chunk("ul", tasks, alt)]
-        return self.generic(el)
+            text = self.table(el)
+        elif name == "ac:structured-macro" and attr(el, AC_NAME) == "code":
+            text = self.code(el)
+        elif name == "ac:task-list":
+            kind, alt = "ul", _alternates(before, "ul")
+            text = self.tasks(el, alt)
+        return Chunk(kind, text, alt) if text else None
 
     def generic(self, el: ET.Element) -> list[Chunk]:
         """Keep an element as storage format, except for any ordinary content
@@ -347,30 +355,18 @@ class _Converter:
     def inline_element(self, el: ET.Element) -> str | _Emphasis:
         name = qname(el.tag)
         extra = _attrs(el)
+        converted = None
         if not extra:
-            for tags, delimiter in (
-                (("strong", "b"), "**"),
-                (("em", "i"), "*"),
-                (("s", "del", "strike"), "~~"),
-            ):
-                if name in tags:
-                    return self.emphasis(el, delimiter)
-            if name == "code" and not len(el):
-                return self.code_span(el.text or "")
-            if name == "br":
-                return "\\\n"
-            if name == "span":
-                return self.inline(items(el))
-        if name == "a" and set(extra) == {"href"} and "a" not in self.inside:
-            return self.link(el)
-        if name == "ac:link" and "a" not in self.inside:
-            link = self.page_link(el)
-            if link is not None:
-                return link
+            converted = self.plain_inline(el, name)
+        if converted is None and "a" not in self.inside:
+            if name == "a" and set(extra) == {"href"}:
+                converted = self.link(el)
+            elif name == "ac:link":
+                converted = self.page_link(el)
         if name == "ac:image":
-            image = self.image(el)
-            if image is not None:
-                return image
+            converted = self.image(el)
+        if converted is not None:
+            return converted
         if name in WRAPPERS and not _has(el, BLOCK):
             return (
                 self.raw_inline(open_tag(el))
@@ -378,6 +374,18 @@ class _Converter:
                 + (self.raw_inline(close_tag(el)))
             )
         return self.raw_inline(to_xml(el))
+
+    def plain_inline(self, el: ET.Element, name: str) -> str | _Emphasis | None:
+        """An inline element without attributes; None if Markdown has nothing for it."""
+        if name in DELIMITERS:
+            return self.emphasis(el, DELIMITERS[name])
+        if name == "code" and not len(el):
+            return self.code_span(el.text or "")
+        if name == "br":
+            return "\\\n"
+        if name == "span":
+            return self.inline(items(el))
+        return None
 
     def emphasis(self, el: ET.Element, delimiter: str) -> str | _Emphasis:
         if delimiter in self.inside:  # <strong> in <strong>: once is enough
@@ -576,6 +584,11 @@ def _is_punct(char: str) -> bool:
 
 def _is_word(char: str) -> bool:
     return not char.isspace() and not _is_punct(char)
+
+
+def _alternates(before: Chunk | None, kind: str) -> bool:
+    """Whether a list needs the other marker, to not join the same kind of list just before it."""
+    return before is not None and before.kind == kind and not before.alt
 
 
 def _attrs(el: ET.Element) -> dict[str, str]:
